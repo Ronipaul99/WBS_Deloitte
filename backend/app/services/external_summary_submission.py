@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from datetime import timedelta
+from time import monotonic
 from uuid import UUID, uuid4
 
 from fastapi import BackgroundTasks, HTTPException
@@ -23,6 +24,10 @@ from app.services.document_workflow_resume import (
     ensure_workflow,
     load_workflow,
     scoped_document,
+)
+from app.services.external_summary_observability import (
+    record_summary_phase,
+    sampled_summary_request,
 )
 from app.services.external_summary_transport import (
     SubmissionFailure,
@@ -170,7 +175,8 @@ async def create_submission(
             previous.input_digest != fingerprint or previous.config_digest != config.fingerprint
         ):
             raise HTTPException(409, detail="An incompatible summary submission already exists.")
-    if previous is None:
+    created = previous is None
+    if created:
         previous = SummaryApiRequest(
             tenant_id=context.tenant.id,
             project_id=document.project_id,
@@ -211,7 +217,15 @@ async def create_submission(
 
     await attach_request(db, previous, workflow)
     result = response_for(previous)
+    committed_at = (
+        await database_now(db) if created and sampled_summary_request(result.request_id) else None
+    )
     await db.commit()
+    if created:
+        record_summary_phase(
+            "request-commit", "saved", context.tenant.id, result.request_id,
+            database_at=committed_at,
+        )
     return result
 
 
@@ -220,9 +234,15 @@ async def publish_submission(
 ):
     if settings.tasks_eager:
         background_tasks.add_task(process_submission, tenant_id, request_id)
+        record_summary_phase("dispatch", "background", tenant_id, request_id)
         return
+    await dispatch_submission(tenant_id, request_id)
+
+
+async def dispatch_submission(tenant_id: UUID, request_id: UUID):
     from app.services.dispatcher import dispatch_app
 
+    started = monotonic()
     try:
         await asyncio.to_thread(
             dispatch_app.send_task, TASK, args=[str(tenant_id), str(request_id)], serializer="json"
@@ -230,6 +250,12 @@ async def publish_submission(
     except Exception:
         # Committed intent remains available for reconciliation. No raw broker error.
         logger.warning("External summary delivery deferred")
+        outcome = "deferred"
+    else:
+        outcome = "published"
+    record_summary_phase(
+        "dispatch", outcome, tenant_id, request_id, elapsed_seconds=monotonic() - started
+    )
 
 
 async def process_submission(
@@ -286,7 +312,14 @@ async def process_submission(
         record.state, record.owner_token = "SUBMITTING", token
         record.attempt_count += 1
         record.lease_expires_at = now + timedelta(seconds=config.total_timeout + 30)
+        first_attempt = record.attempt_count == 1
+        queue_seconds = (now - utc(record.created_at)).total_seconds() if first_attempt else None
         await db.commit()
+    record_summary_phase(
+        "submission-queue", "picked-up" if first_attempt else "retry-picked-up",
+        tenant_id, request_id, database_at=now, elapsed_seconds=queue_seconds,
+    )
+    started = monotonic()
     try:
         ack = await submit(document_id, config)
         if ack.document_id != document_id:
@@ -300,6 +333,7 @@ async def process_submission(
         error, ack = exc.code, None
     except Exception:
         state, error, ack = "SUBMISSION_UNKNOWN", "EXTERNAL_SUMMARY_SUBMISSION_UNKNOWN", None
+    submit_seconds = monotonic() - started
     async with session_factory() as db:
         await ensure_tenant_transaction(db, tenant_id)
         record = await db.scalar(
@@ -325,6 +359,10 @@ async def process_submission(
             record.external_job_id = ack.job_id
             record.acknowledgement = ack.model_dump(mode="json")
         await db.commit()
+    record_summary_phase(
+        "external-acknowledgement", state.lower(), tenant_id, request_id,
+        job_id=ack.job_id if ack else None, database_at=now, elapsed_seconds=submit_seconds,
+    )
 
 
 async def reconcile_submissions(*, session_factory=SessionLocal, settings: Settings | None = None):
@@ -369,15 +407,5 @@ async def reconcile_submissions(*, session_factory=SessionLocal, settings: Setti
                     pending.append(record.id)
             await db.commit()
         # Publish only; this task never waits for child work on a single-slot worker.
-        from app.services.dispatcher import dispatch_app
-
         for request_id in pending:
-            try:
-                await asyncio.to_thread(
-                    dispatch_app.send_task,
-                    TASK,
-                    args=[str(tenant_id), str(request_id)],
-                    serializer="json",
-                )
-            except Exception:
-                logger.warning("External summary reconciliation delivery deferred")
+            await dispatch_submission(tenant_id, request_id)

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import {
   Check,
   Loader2,
@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { ApiError } from '../services/apiClient';
 import { getCurrentIngestion } from '../services/ingestionApi';
-import { PollingTimeoutError, pollResource } from '../services/polling';
+import { pollResource } from '../services/polling';
 import {
   isSupportedIngestionState,
   presentIngestionStatus,
@@ -19,11 +19,14 @@ import {
 import type {
   DocumentResponse,
   IngestionStatusResponse,
-  ProcessingDocStatusResponse,
   StepStatus,
   TemplateResponse,
 } from '../services/workflowTypes';
 import './ProcessingProjectDocumentScreen.css';
+
+type RunIdentity = { jobId: string; runId: string };
+type ContinueWorkflow = (signal: AbortSignal, replacement?: RunIdentity) =>
+  Promise<'opened' | 'unavailable' | RunIdentity>;
 
 interface ProcessingProjectDocumentScreenProps {
   tenantId: string;
@@ -33,13 +36,63 @@ interface ProcessingProjectDocumentScreenProps {
   template: TemplateResponse | null;
   initialStatus: IngestionStatusResponse;
   onBack: (completed: boolean) => void;
-  onContinue?: () => void;
+  onContinue?: ContinueWorkflow;
+  onOpenCurrent: (current: IngestionStatusResponse, signal: AbortSignal) => Promise<boolean>;
+}
+
+function CompletionNotice({ onContinue }: { onContinue: ContinueWorkflow }) {
+  const [phase, setPhase] = useState<'resolving' | 'resolved' | 'failed' | 'replaced' | 'denied'>('resolving');
+  const [replacement, setReplacement] = useState<RunIdentity>();
+  const readCheckpoint = useEffectEvent(onContinue);
+  const pending = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => pending.current?.abort(), []);
+
+  useEffect(() => {
+    if (phase !== 'resolving') return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
+    // Strict Mode replays mount effects. Start only if this mount survives cleanup.
+    queueMicrotask(async () => {
+      if (signal.aborted) return;
+      try {
+        const result = await readCheckpoint(signal, replacement);
+        if (signal.aborted) return;
+        if (typeof result === 'object') {
+          setReplacement(result);
+          setPhase('replaced');
+        } else {
+          setPhase(result === 'opened' ? 'resolved' : 'failed');
+        }
+      } catch (reason) {
+        if (!signal.aborted) setPhase(reason instanceof ApiError && [403, 404].includes(reason.status)
+          ? 'denied' : 'failed');
+      }
+    });
+    return () => {
+      controller.abort();
+      pending.current = null;
+    };
+  }, [phase, replacement]);
+
+  return <>
+    <p className="wbs-proc-subtitle" role="status">
+      {phase === 'resolving' && 'Document processed. Preparing summary options…'}
+      {phase === 'failed' && 'Document processed. The next step could not be loaded.'}
+      {phase === 'denied' && 'Document processed. This workflow is no longer available in this workspace.'}
+      {phase === 'replaced' && 'A newer processing run is available for this document.'}
+      {phase === 'resolved' && 'Next step ready.'}
+    </p>
+    {phase === 'failed' && <button type="button" className="wbs-proc-back-btn" onClick={() => setPhase('resolving')}>
+      <RefreshCw size={14} /> Check next step
+    </button>}
+    {phase === 'replaced' && <button type="button" className="wbs-proc-back-btn" onClick={() => setPhase('resolving')}>
+      Open current workflow
+    </button>}
+  </>;
 }
 
 function safeConnectionMessage(reason: unknown): string {
-  if (reason instanceof PollingTimeoutError) {
-    return 'Processing is taking longer than expected. Check the status again in a moment.';
-  }
   if (reason instanceof ApiError) {
     if (reason.status === 401) return 'Your session expired. Sign in again to check processing status.';
     if (reason.status === 403 || reason.status === 404) {
@@ -49,23 +102,40 @@ function safeConnectionMessage(reason: unknown): string {
   return 'The latest processing status is temporarily unavailable. Your ingestion has not been restarted.';
 }
 
-function validateStatus(
-  value: IngestionStatusResponse,
-  documentId: string,
-  jobId: string,
-  processingRunId: string,
-): IngestionStatusResponse {
-  if (
-    value.document_id !== documentId
-    || value.job_id !== jobId
-    || value.processing_run_id !== processingRunId
-  ) {
-    throw new Error('The processing status did not match the active document workflow.');
+function supported(value: IngestionStatusResponse, documentId: string) {
+  return value?.document_id === documentId && typeof value.job_id === 'string' && !!value.job_id
+    && typeof value.processing_run_id === 'string' && !!value.processing_run_id
+    && Number.isInteger(value.progress) && value.progress >= 0 && value.progress <= 100
+    && Number.isInteger(value.attempt_count) && value.attempt_count >= 0
+    && Number.isInteger(value.maximum_attempts) && value.maximum_attempts > 0
+    && (value.status === 'CANCELLED' || (isSupportedIngestionState(value.status, value.stage)
+      && (value.status === 'COMPLETED') === (value.stage === 'COMPLETED')
+      && (value.status === 'FAILED') === (value.stage === 'FAILED')));
+}
+
+function terminal(value: IngestionStatusResponse) {
+  return ['COMPLETED', 'FAILED', 'CANCELLED'].includes(value.status);
+}
+
+class ReplacedRun extends Error {
+  constructor(readonly current: IngestionStatusResponse) {
+    super('A newer processing run is available for this document.');
   }
-  if (!isSupportedIngestionState(value.status, value.stage)) {
-    throw new Error('The processing service returned an unsupported state.');
+}
+
+// The worker keeps a job-wide high-water mark across retries. Use the confirmed
+// stage milestone on later attempts so an old percentage cannot leak through.
+const retryMilestones: Record<string, number> = {
+  QUEUED: 0, SCANNING: 10, EXTRACTING: 30, CHUNKING: 50, EMBEDDING: 65, PERSISTING: 80, ACTIVATING: 95,
+};
+
+function attemptSnapshot(next: IngestionStatusResponse, previous: IngestionStatusResponse | null) {
+  const earlier = previous?.attempt_count === next.attempt_count ? previous.progress : 0;
+  let progress = next.progress;
+  if (next.attempt_count > 1 && !terminal(next)) {
+    progress = next.stage === 'RETRY_WAIT' ? earlier : Math.min(progress, retryMilestones[next.stage]);
   }
-  return value;
+  return { ...next, progress: Math.max(earlier, progress) };
 }
 
 export default function ProcessingProjectDocumentScreen({
@@ -77,60 +147,85 @@ export default function ProcessingProjectDocumentScreen({
   initialStatus,
   onBack,
   onContinue,
+  onOpenCurrent,
 }: ProcessingProjectDocumentScreenProps) {
-  const initialStatusIsValid = initialStatus.document_id === document.id
-    && initialStatus.job_id === jobId
-    && initialStatus.processing_run_id === processingRunId
-    && isSupportedIngestionState(initialStatus.status, initialStatus.stage);
-  const [data, setData] = useState<ProcessingDocStatusResponse | null>(() => (
-    initialStatusIsValid
-      ? presentIngestionStatus(initialStatus, document, template, initialStatus.progress)
-      : null
-  ));
-  const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [retryTrigger, setRetryTrigger] = useState(0);
-  const highestProgress = useRef(initialStatusIsValid ? initialStatus.progress : 0);
+  const scopeValid = document.tenant_id === tenantId && (!template || template.tenant_id === tenantId);
+  const [snapshot, setSnapshot] = useState(() => scopeValid && supported(initialStatus, document.id)
+    && initialStatus.job_id === jobId && initialStatus.processing_run_id === processingRunId
+    ? attemptSnapshot(initialStatus, null) : null);
+  const [connectionError, setConnectionError] = useState<Error | null>(null);
+  const [connection, setConnection] = useState<'watching' | 'reconnecting' | 'restored'>('watching');
+  const [refreshEvents] = useState(() => new EventTarget());
+  const openController = useRef<AbortController | null>(null);
+  const [opening, setOpening] = useState(false);
+  const [openFailed, setOpenFailed] = useState(false);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const data = snapshot && presentIngestionStatus(snapshot, document, template);
+  const finished = snapshot !== null && terminal(snapshot);
 
   useEffect(() => {
     headingRef.current?.focus();
+    return () => openController.current?.abort();
   }, []);
 
   useEffect(() => {
+    if (!scopeValid || finished) return;
     const controller = new AbortController();
-    const run = async () => {
-      try {
-        setConnectionError(null);
-        const status = await pollResource({
-          signal: controller.signal,
-          request: async (signal) => {
-            const next = validateStatus(
-              await getCurrentIngestion(tenantId, document.id, signal),
-              document.id,
-              jobId,
-              processingRunId,
-            );
-            highestProgress.current = Math.max(highestProgress.current, next.progress);
-            setData(presentIngestionStatus(next, document, template, highestProgress.current));
-            return next;
-          },
-          isTerminal: (value) => value.status === 'COMPLETED' || value.status === 'FAILED',
-        });
-        if (controller.signal.aborted) return;
-        highestProgress.current = Math.max(highestProgress.current, status.progress);
-        setData(presentIngestionStatus(status, document, template, highestProgress.current));
-      } catch (reason: unknown) {
-        if (controller.signal.aborted) return;
-        setConnectionError(safeConnectionMessage(reason));
-      }
+    const page = window.document;
+    const wake = () => {
+      if (!page.hidden) refreshEvents.dispatchEvent(new Event('refresh'));
     };
-    void run();
-    return () => controller.abort();
-  }, [document, jobId, processingRunId, retryTrigger, template, tenantId]);
+    page.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', wake);
+    window.addEventListener('focus', wake);
+    void pollResource({
+      signal: controller.signal,
+      request: async (signal) => {
+        const value = await getCurrentIngestion(tenantId, document.id, signal);
+        if (supported(value, document.id) && (value.job_id !== jobId || value.processing_run_id !== processingRunId)) {
+          throw new ReplacedRun(value);
+        }
+        return value;
+      },
+      observation: {
+        accepts: (value) => supported(value, document.id) && value.job_id === jobId && value.processing_run_id === processingRunId,
+        scheduling: { events: refreshEvents, paused: () => page.hidden },
+        onState: (state) => {
+          if (state.phase === 'reconnecting') setConnection('reconnecting');
+          if (state.phase === 'observing' || state.phase === 'terminal') {
+            setConnection((previous) => previous === 'reconnecting' ? 'restored' : previous);
+            setSnapshot((previous) => attemptSnapshot(state.last.value, previous));
+          }
+        },
+      },
+      isTerminal: terminal,
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted) return;
+      setSnapshot(null);
+      setConnectionError(error instanceof Error ? error : new Error());
+    });
+    return () => {
+      controller.abort();
+      page.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('online', wake);
+      window.removeEventListener('focus', wake);
+    };
+  }, [document.id, finished, jobId, processingRunId, refreshEvents, scopeValid, tenantId]);
 
-  const handleCheckAgain = () => {
-    setConnectionError(null);
-    setRetryTrigger((prev) => prev + 1);
+  const openCurrent = async (current: IngestionStatusResponse) => {
+    if (openController.current) return;
+    const controller = new AbortController();
+    openController.current = controller;
+    setOpening(true);
+    try {
+      const opened = await onOpenCurrent(current, controller.signal);
+      if (!controller.signal.aborted) setOpenFailed(!opened);
+    } catch {
+      if (!controller.signal.aborted) setOpenFailed(true);
+    } finally {
+      openController.current = null;
+      if (!controller.signal.aborted) setOpening(false);
+    }
   };
 
   const renderIndicator = (status: StepStatus) => {
@@ -158,7 +253,7 @@ export default function ProcessingProjectDocumentScreen({
     return <div className="wbs-proc-indicator wbs-proc-indicator-pending" aria-label="Pending" />;
   };
 
-  if (connectionError) {
+  if (!scopeValid || connectionError) {
     return (
       <div className="wbs-proc-container">
         <div className="app-missing-job-card" role="alert">
@@ -166,11 +261,14 @@ export default function ProcessingProjectDocumentScreen({
             <AlertTriangle size={24} />
           </div>
           <h2 className="app-missing-job-title">Processing status unavailable</h2>
-          <p className="app-missing-job-desc">{connectionError}</p>
+          <p className="app-missing-job-desc">{!scopeValid ? 'This document is unavailable in the current workspace.'
+            : connectionError instanceof ReplacedRun ? connectionError.message : safeConnectionMessage(connectionError)}</p>
+          {openFailed && <p>Could not open the current workflow. Check the project and try again.</p>}
           <div className="wbs-proc-error-actions">
-            <button type="button" onClick={handleCheckAgain} className="app-missing-job-btn">
-              <RefreshCw size={14} /> Check status again
-            </button>
+            {connectionError instanceof ReplacedRun && <button type="button" disabled={opening}
+              onClick={() => void openCurrent(connectionError.current)} className="app-missing-job-btn">
+              {opening ? 'Opening workflow…' : 'Open current workflow'}
+            </button>}
             <button type="button" onClick={() => onBack(false)} className="wbs-proc-back-btn">
               <ArrowLeft size={14} /> Back to project
             </button>
@@ -180,24 +278,35 @@ export default function ProcessingProjectDocumentScreen({
     );
   }
 
+  const reconnecting = connection === 'reconnecting';
+  const reconnectNotice = <div className={reconnecting ? 'wbs-proc-error-actions' : 'sr-only'}>
+    <span role="status">{reconnecting
+      ? `Reconnecting. ${data ? 'Last confirmed stage: ' + data.stage.replace('_', ' ').toLowerCase() + '.' : 'Checking document processing.'}`
+      : connection === 'restored' && 'Connection restored.'}</span>
+    {reconnecting && <button type="button" className="wbs-proc-back-btn" onClick={() => refreshEvents.dispatchEvent(new Event('refresh'))}>
+      <RefreshCw size={14} /> Check now
+    </button>}
+  </div>;
+
   if (!data) {
     return (
       <div className="wbs-state-loading" role="status" aria-live="polite">
         <Loader2 size={34} color="#0284C7" className="wbs-spinner" />
         <span className="wbs-state-loading-text">Checking document processing status...</span>
+        {reconnectNotice}
       </div>
     );
   }
 
-  if (data.overallStatus === 'FAILED') {
+  if (data.overallStatus === 'FAILED' || snapshot?.status === 'CANCELLED') {
     return (
       <div className="wbs-proc-container">
         <div className="app-missing-job-card" role="alert">
           <div className="app-missing-job-icon-box" style={{ backgroundColor: '#fee2e2', color: '#dc2626' }}>
             <AlertTriangle size={24} />
           </div>
-          <h2 className="app-missing-job-title">Document processing stopped</h2>
-          <p className="app-missing-job-desc">{data.errorMessage}</p>
+          <h2 className="app-missing-job-title">{snapshot?.status === 'CANCELLED' ? 'Document processing cancelled' : 'Document processing stopped'}</h2>
+          {snapshot?.status !== 'CANCELLED' && <p className="app-missing-job-desc">{data.errorMessage}</p>}
           <button type="button" onClick={() => onBack(false)} className="app-missing-job-btn">
             <ArrowLeft size={14} /> Back to project
           </button>
@@ -216,7 +325,11 @@ export default function ProcessingProjectDocumentScreen({
           </div>
           <span className="wbs-proc-progress-value">{data.progress}%</span>
         </div>
-        <p className="wbs-proc-subtitle" aria-live="polite">{data.subtitle}</p>
+        {data.overallStatus === 'COMPLETED' && scopeValid && onContinue
+          ? <CompletionNotice onContinue={onContinue} />
+          : <p className="wbs-proc-subtitle" aria-live="polite">{data.subtitle}</p>}
+        {snapshot && snapshot.attempt_count > 1 && <p>Attempt {snapshot.attempt_count} of {snapshot.maximum_attempts}</p>}
+        {reconnectNotice}
         <div
           className="wbs-proc-overall-progress"
           role="progressbar"
@@ -312,9 +425,6 @@ export default function ProcessingProjectDocumentScreen({
       </div>
 
       <div className="wbs-proc-footer">
-        {data.overallStatus === 'COMPLETED' && onContinue && (
-          <button type="button" className="app-missing-job-btn" onClick={onContinue}>Continue saved work</button>
-        )}
         <button
           type="button"
           onClick={() => onBack(data.overallStatus === 'COMPLETED')}

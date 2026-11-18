@@ -30,6 +30,18 @@ function requestHeaders(init?: RequestInit): Headers {
   return headers;
 }
 
+function retryAfterSeconds(response: Response): number | null {
+  const header = response.headers.get('Retry-After')?.trim();
+  if (!header) return null;
+  if (/^\d+$/.test(header)) {
+    const seconds = Number(header);
+    return Number.isSafeInteger(seconds) ? seconds : null;
+  }
+  if (!/[a-z]/i.test(header)) return null;
+  const deadline = Date.parse(header);
+  return Number.isFinite(deadline) ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : null;
+}
+
 async function errorFromResponse(response: Response): Promise<ApiError> {
   let message = 'The request could not be completed.';
   const fieldErrors: Record<string, string> = {};
@@ -53,25 +65,21 @@ async function errorFromResponse(response: Response): Promise<ApiError> {
       if (typeof body.detail.code === 'string') code = body.detail.code;
       if (typeof body.detail.message === 'string') message = body.detail.message;
     }
-    const rawRetryAfter = response.headers.get('Retry-After');
-    const retryAfter = rawRetryAfter ? Number.parseInt(rawRetryAfter, 10) : Number.NaN;
     return new ApiError(
       message,
       response.status,
       fieldErrors,
-      Number.isFinite(retryAfter) ? retryAfter : null,
+      retryAfterSeconds(response),
       code,
     );
   } catch {
     // The response did not contain a JSON error body.
   }
-  const rawRetryAfter = response.headers.get('Retry-After');
-  const retryAfter = rawRetryAfter ? Number.parseInt(rawRetryAfter, 10) : Number.NaN;
   return new ApiError(
     message,
     response.status,
     fieldErrors,
-    Number.isFinite(retryAfter) ? retryAfter : null,
+    retryAfterSeconds(response),
   );
 }
 

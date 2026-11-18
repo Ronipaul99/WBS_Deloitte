@@ -43,12 +43,13 @@ async function setup(page: Page, options: { viewer?: boolean; progress?: boolean
   const context = await setupDocumentWorkflow(page, { listSaved: true, stage: options.progress ? 'SUMMARIZING' : 'SUMMARY_REVIEW' });
   if (options.viewer) await mockAuthenticatedUser(page, { role: 'VIEWER', permissions: VIEWER_PERMISSIONS });
   const runtime = { summary: summary(), status: metadata(), patches: [] as StructuredSummaryPatch[], approvals: 0,
-    posts: 0, conflict: false, delay: null as Promise<void> | null, gets: 0 };
+    posts: 0, conflict: false, delay: null as Promise<void> | null, gets: 0, statusReads: 0 };
   Object.assign(context.state, { summary_id: summaryId, summary_revision: 1, summary_job_id: jobId,
     processing_run_id: runId, external_summary: runtime.status, allowed_actions: [] });
   await page.route(`**/documents/${ids.document}/summary**`, async (route) => {
     const request = route.request();
     if (request.url().includes('/requests/')) {
+      runtime.statusReads++;
       if (options.progress && runtime.status.result_state === 'IMPORTED') { context.state.resume_screen = 'doc_summary'; context.state.stage = 'SUMMARY_REVIEW'; }
       return route.fulfill({ json: runtime.status });
     }
@@ -84,6 +85,26 @@ async function setup(page: Page, options: { viewer?: boolean; progress?: boolean
   };
   return { ...context, runtime, open };
 }
+
+test('completion opens an already imported review from one checkpoint read and focuses its heading', async ({ page }) => {
+  const { state, calls, runtime, open } = await setup(page);
+  state.processing_run_id = runId;
+  state.ingestion_job_id = '40000000-0000-4000-8000-000000000001';
+  state.stage = 'INGESTING';
+  state.resume_screen = 'doc_processing';
+  await page.route('**/ingestions/current', route => {
+    state.stage = 'SUMMARY_REVIEW';
+    state.resume_screen = 'doc_summary';
+    return route.fulfill({ json: { document_id: ids.document, job_id: state.ingestion_job_id,
+      processing_run_id: runId, stage: 'COMPLETED', status: 'COMPLETED', progress: 100,
+      attempt_count: 1, maximum_attempts: 3, chunk_count: 10 } });
+  });
+  await open();
+  await expect(page.getByRole('heading', { name: 'Review Project Summary' })).toBeFocused();
+  await expect(page.getByText('original-scope.csv', { exact: true })).toBeVisible();
+  expect(calls.reads).toBe(2); // Initial processing session plus its completion checkpoint.
+  expect(runtime.posts).toBe(0);
+});
 
 test('seven ordered sections, evidence namespaces, truthful confidence and responsive review', async ({ page }, testInfo) => {
   const { runtime, open } = await setup(page); await open();
@@ -159,19 +180,47 @@ test('viewer sees read-only content and no save or approval controls', async ({ 
   await expect(page.getByRole('button', { name: 'Approve summary' })).toHaveCount(0);
 });
 
-test('imported progress refreshes and opens only matching persisted review', async ({ page }) => {
-  const { runtime, state, open } = await setup(page, { progress: true });
+test('imported progress renders the committed revision without duplicate reads and reloads a fresh revision', async ({ page }, testInfo) => {
+  const { runtime, state, calls, open } = await setup(page, { progress: true });
   runtime.status.result_state = 'NOT_READY'; runtime.status.status = 'IN_PROGRESS'; runtime.status.provider_status = 'RUNNING';
   runtime.status.progress = 20; runtime.status.summary_id = null; runtime.status.summary_revision = null;
   state.summary_id = null; state.summary_revision = null;
-  await page.clock.install(); await open();
+  await open();
   await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '20');
   Object.assign(runtime.status, { status: 'COMPLETED', provider_status: 'COMPLETED', progress: 100, result_state: 'IMPORT_PENDING' });
-  await page.clock.fastForward(5000);
-  await expect(page.getByRole('heading', { name: 'Finalizing summary' })).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByRole('heading', { name: 'Generation complete. Saving summary', exact: true })).toBeVisible();
+  const beforeImport = { summary: runtime.gets, checkpoint: calls.reads, status: runtime.statusReads };
+  expect(beforeImport.summary).toBe(0);
   Object.assign(runtime.status, metadata()); state.summary_id = summaryId; state.summary_revision = 1;
-  await page.clock.fastForward(5000);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(page.getByRole('heading', { name: 'Review Project Summary' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: /^Revision 1\b/ })).toBeVisible();
+  const measures = () => page.evaluate(() => performance.getEntriesByType('measure')
+    .filter(entry => entry.name.startsWith('wbs:summary:observed-'))
+    .map(({ name, duration }) => ({ name, durationMs: duration })));
+  const phases = async () => (await measures()).map(({ name }) => name);
+  await expect.poll(phases).toEqual(expect.arrayContaining([
+    'wbs:summary:observed-import', 'wbs:summary:observed-review-load', 'wbs:summary:observed-review-render',
+  ]));
+  expect(await phases()).not.toContain('wbs:summary:observed-queue-wait');
+  const reviewReads = {
+    summary: runtime.gets - beforeImport.summary,
+    checkpoint: calls.reads - beforeImport.checkpoint,
+    status: runtime.statusReads - beforeImport.status,
+  };
+  expect(reviewReads).toEqual({ summary: 1, checkpoint: 1, status: 1 });
+  await testInfo.attach('mocked-summary-import-handoff', {
+    contentType: 'application/json',
+    body: JSON.stringify({ reviewReads, phases: await measures() }),
+  });
+  runtime.summary.revision = 2;
+  runtime.status.summary_revision = 2;
+  state.summary_revision = 2;
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Review Project Summary' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: /^Revision 2\b/ })).toBeVisible();
+  expect(runtime.gets).toBeGreaterThan(1);
   expect(runtime.posts).toBe(0);
 });
 

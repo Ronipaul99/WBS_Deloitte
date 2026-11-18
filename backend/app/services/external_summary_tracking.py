@@ -18,6 +18,7 @@ from app.models.external_summary import (
 )
 from app.schemas.external_summary_tracking import ExternalSummaryStatus
 from app.services.document_content import database_now, utc
+from app.services.external_summary_observability import record_summary_phase
 from app.services.external_summary_submission import authorized_inputs
 from app.services.external_summary_transport import SubmissionFailure, submission_configuration
 
@@ -309,9 +310,15 @@ async def read_status(
             workflow.summary_job_id = record.external_job_id
             workflow.checkpoint_revision += 1
             binding.verified_at = now
-        if record.database_verified_at is None:
+        first_verified = record.database_verified_at is None
+        if first_verified:
             record.database_verified_at = now
         await db.flush()
+        if first_verified:
+            record_summary_phase(
+                "job-verification", normalized.lower(), tenant_id, request_id,
+                job_id=record.external_job_id, database_at=now,
+            )
     if imported is not None and imported.state in {"INVALID", "STALE"}:
         return failure(
             view, imported.error_code or "SUMMARY_IMPORT_INVALID", stale=imported.state == "STALE"

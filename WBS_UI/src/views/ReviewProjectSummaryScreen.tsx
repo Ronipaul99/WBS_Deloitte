@@ -12,7 +12,7 @@ import {
 import {
   approveSummary,
   approveStructuredSummary,
-  assertImportedSummary,
+  assertImportedWorkflowSummary,
   isStructuredSummary,
   getSummary,
   updateSummary,
@@ -29,6 +29,8 @@ import type {
   ProjectSummaryResponse,
   SummarySectionItem,
   TemplateResponse,
+  WorkflowState,
+  WorkflowSession,
 } from '../services/workflowTypes';
 import { useAuth } from '../auth/authContext';
 import { PERMISSIONS } from '../auth/permissions';
@@ -41,6 +43,8 @@ export type ReviewProjectSummaryScreenProps = {
   template: TemplateResponse | null;
   workflowId?: string;
   expectedExternal?: ExternalSummaryStatus | null;
+  initialCheckpoint?: WorkflowState;
+  initialReview?: WorkflowSession['summaryReview'];
   navigationGuardRef?: RefObject<((proceed: () => void) => void) | null>;
   onProceedToAnalyze?: (generationJobId: string, summaryId: string) => void;
   onDiscard?: () => void;
@@ -80,6 +84,8 @@ export default function ReviewProjectSummaryScreen({
   template,
   workflowId,
   expectedExternal,
+  initialCheckpoint,
+  initialReview,
   navigationGuardRef,
   onProceedToAnalyze,
   onDiscard,
@@ -87,9 +93,20 @@ export default function ReviewProjectSummaryScreen({
   const { can } = useAuth();
   const canUpdateSummary = can(PERMISSIONS.SUMMARY_UPDATE);
   const canGenerateWbs = can(PERMISSIONS.SUMMARY_APPROVE) && can(PERMISSIONS.WBS_GENERATE);
-  const [data, setData] = useState<ProjectSummaryResponse | null>(null);
-  const [activeSectionId, setActiveSectionId] = useState<number | string>(1);
-  const [editableSections, setEditableSections] = useState<SummarySectionItem[]>([]);
+  const [data, setData] = useState<ProjectSummaryResponse | null>(() => {
+    if (!initialReview || !initialCheckpoint || !workflowId || !can(PERMISSIONS.SUMMARY_READ)) return null;
+    try {
+      assertImportedWorkflowSummary(initialReview.summary, initialCheckpoint, {
+        tenantId, workflowId, projectId: project.id, documentId: document.id, expected: expectedExternal,
+      });
+      return presentSummary(initialReview.summary, project, document);
+    } catch {
+      return null;
+    }
+  });
+  const [usedHandoff] = useState(data !== null);
+  const [activeSectionId, setActiveSectionId] = useState<number | string>(data?.sections[0]?.id ?? 1);
+  const [editableSections, setEditableSections] = useState<SummarySectionItem[]>(data?.sections ?? []);
   const [isSaving, setIsSaving] = useState(false);
   const [isProceeding, setIsProceeding] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -119,6 +136,11 @@ export default function ReviewProjectSummaryScreen({
   }, [dirty]);
 
   useEffect(() => {
+    if (usedHandoff) initialReview?.timing.record('review-rendered');
+  }, [initialReview, usedHandoff]);
+
+  useEffect(() => {
+    if (retryNonce === 0 && usedHandoff) return () => controller.current?.abort();
     let isActive = true;
     const loading = new AbortController();
     controller.current = loading;
@@ -129,17 +151,12 @@ export default function ReviewProjectSummaryScreen({
         const summary = await getSummary(tenantId, document.id, loading.signal);
         if (isStructuredSummary(summary) && !workflowId) throw new Error('The imported summary workflow is unavailable.');
         if (workflowId && (isStructuredSummary(summary) || expectedExternal)) {
-          const current = await getWorkflow(tenantId, workflowId, loading.signal);
+          const current = retryNonce === 0 && initialCheckpoint && !initialReview
+            ? initialCheckpoint : await getWorkflow(tenantId, workflowId, loading.signal);
           if (isStructuredSummary(summary) || current.external_summary) {
-            if (!isStructuredSummary(summary) || !current.external_summary || current.resume_screen !== 'doc_summary'
-              || current.document_id !== document.id || current.project_id !== project.id
-              || (expectedExternal && (current.external_summary.request_id !== expectedExternal.request_id
-                || current.external_summary.job_id !== expectedExternal.job_id))
-              || current.summary_id !== summary.id || current.summary_revision !== summary.revision
-              || summary.structured_summary.generated_result.data.project_id !== project.id) {
-              throw new Error('The imported summary is stale or unavailable. Refresh saved status.');
-            }
-            assertImportedSummary(summary, current.external_summary);
+            assertImportedWorkflowSummary(summary, current, {
+              tenantId, workflowId, projectId: project.id, documentId: document.id, expected: expectedExternal,
+            });
           }
         }
         if (!isActive) return;
@@ -167,7 +184,7 @@ export default function ReviewProjectSummaryScreen({
       loading.abort();
       controller.current?.abort();
     };
-  }, [document, project, retryNonce, tenantId, workflowId, expectedExternal]);
+  }, [document, project, retryNonce, tenantId, workflowId, expectedExternal, initialCheckpoint, initialReview, usedHandoff]);
 
   if (loadError) {
     return (

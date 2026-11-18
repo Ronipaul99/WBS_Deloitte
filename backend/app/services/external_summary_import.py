@@ -31,6 +31,7 @@ from app.models.external_summary import (
 )
 from app.schemas.external_summary_result import ExternalSummaryResult, StoredExternalSummary
 from app.services.document_content import database_now, utc
+from app.services.external_summary_observability import record_summary_phase
 from app.services.external_summary_tracking import READ_PERMISSIONS, job_scope, read_status
 from app.services.ingestion.chunking import canonical_chunk_sha256
 from app.services.ingestion.types import confirmed_format_from_suffix
@@ -454,7 +455,14 @@ async def accept_result(
         await db.flush()
         if fault:
             await fault("marker", db)
+        before_commit = await database_now(db)
+        import_seconds = (before_commit - utc(row.created_at)).total_seconds()
+        job_id = record.external_job_id
         await db.commit()
+        record_summary_phase(
+            "import", "committed", tenant_id, request_id,
+            job_id=job_id, database_at=before_commit, elapsed_seconds=import_seconds,
+        )
         if fault:
             await fault("committed", db)
         return summary.id

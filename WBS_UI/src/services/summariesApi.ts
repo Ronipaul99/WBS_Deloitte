@@ -1,15 +1,17 @@
 import { apiRequest } from './apiClient';
-import type { ExternalSummaryStatus, ExternalSummarySubmission, RequirementRecord, SummaryResponse, SummarySubmissionResponse, StructuredSummaryResponse, StructuredSummaryPatch } from './workflowTypes';
+import type { ExternalSummaryStatus, ExternalSummarySubmission, RequirementRecord, SummaryResponse, SummarySubmissionResponse, StructuredSummaryResponse, StructuredSummaryPatch, WorkflowState } from './workflowTypes';
 
 export async function startSummary(
   tenantId: string,
   documentId: string,
   signal?: AbortSignal,
   workflowId?: string,
+  requestKey?: string,
 ): Promise<SummarySubmissionResponse> {
   const value = await apiRequest<SummarySubmissionResponse>(`/tenants/${tenantId}/documents/${documentId}/summary${workflowId ? `?workflow_id=${workflowId}` : ''}`, {
     method: 'POST',
     signal,
+    headers: requestKey ? { 'Idempotency-Key': requestKey } : undefined,
   });
   if (!value || typeof value !== 'object') throw new Error('Unsupported summary submission response.');
   if ('execution_backend' in value) {
@@ -122,6 +124,25 @@ export function assertImportedSummary(summary: SummaryResponse, status: External
     || summary.id !== status.summary_id || summary.revision !== status.summary_revision
     || summary.document_id !== status.document_id || summary.provenance.request_id !== status.request_id
     || summary.provenance.job_id !== status.job_id) throw new Error('The imported summary does not match this saved request. Refresh saved status.');
+}
+
+export function assertImportedWorkflowSummary(
+  summary: SummaryResponse,
+  checkpoint: WorkflowState,
+  scope: { tenantId: string; workflowId: string; projectId: string; documentId: string; expected?: ExternalSummaryStatus | null },
+): asserts summary is StructuredSummaryResponse {
+  const status = checkpoint.external_summary;
+  if (!isStructuredSummary(summary) || !status || checkpoint.resume_screen !== 'doc_summary'
+    || checkpoint.workflow_id !== scope.workflowId || checkpoint.document_id !== scope.documentId
+    || checkpoint.project_id !== scope.projectId || checkpoint.document.tenant_id !== scope.tenantId
+    || summary.tenant_id !== scope.tenantId || checkpoint.summary_id !== summary.id
+    || checkpoint.summary_revision !== summary.revision
+    || summary.structured_summary.generated_result.data.project_id !== scope.projectId
+    || summary.provenance.processing_run_id !== checkpoint.processing_run_id) {
+    throw new Error('The imported summary is stale or unavailable. Refresh saved status.');
+  }
+  validateSummaryStatus(status, scope.documentId, scope.workflowId, scope.expected?.request_id ?? status.request_id, scope.expected?.job_id);
+  assertImportedSummary(summary, status);
 }
 
 export function validateSummary(value: SummaryResponse, tenantId: string, documentId: string): SummaryResponse {

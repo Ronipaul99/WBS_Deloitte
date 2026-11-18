@@ -32,12 +32,12 @@ from app.services.ingestion.tokenizer import LocalBgeTokenizer
 from app.services.ingestion.types import ExtractionLimits
 
 
-def evaluate_queries(chunks, vectors, questions, provider):
+def evaluate_queries(chunks, vectors, questions, provider, *, rerank=True, emit_progress=True):
     import numpy as np
 
     from app.services.ingestion.reranking import get_reranker
 
-    reranker = get_reranker()
+    reranker = get_reranker() if rerank else None
 
     matrix = np.asarray(vectors, dtype=np.float32)
     matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
@@ -77,9 +77,13 @@ def evaluate_queries(chunks, vectors, questions, provider):
             [record(i) for i in semantic_order], [record(i) for i in lexical_order], limit=60
         )
         rerank_started = time.monotonic()
-        scores = reranker.score(
-            question["query"],
-            [" > ".join(hit.heading_path) + "\n" + hit.content for hit in candidates],
+        scores = (
+            reranker.score(
+                question["query"],
+                [" > ".join(hit.heading_path) + "\n" + hit.content for hit in candidates],
+            )
+            if reranker
+            else [hit.score for hit in candidates]
         )
         hits = sorted(
             zip(candidates, scores, strict=True),
@@ -107,23 +111,48 @@ def evaluate_queries(chunks, vectors, questions, provider):
                 "relevant_ordinals": relevant,
                 "semantic_top5": semantic_order[:5],
                 "hybrid_preview_top5": hit_ordinals,
+                "exact_cosine_top5": [
+                    {
+                        "ordinal": i,
+                        "pages": chunks[i].page_numbers,
+                        "cosine_similarity": float(similarities[i]),
+                    }
+                    for i in semantic_order[:5]
+                ],
+                "hybrid_top5_details": [
+                    {
+                        "ordinal": hit.ordinal,
+                        "pages": chunks[hit.ordinal].page_numbers,
+                        "cosine_similarity": float(similarities[hit.ordinal]),
+                        "score": score,
+                    }
+                    for hit, score in hits
+                ],
                 "semantic_hit": bool(set(relevant) & set(semantic_order[:5])),
                 "hybrid_preview_hit": bool(set(relevant) & set(hit_ordinals)),
-                "reranker_scores": [item[1] for item in hits],
+                "reranker_scores": [item[1] for item in hits] if reranker else None,
                 "rerank_seconds": time.monotonic() - rerank_started,
                 "top_cosine": float(max(similarities)),
                 "relevant_in_candidates": [
                     hit.ordinal for hit in candidates if hit.ordinal in relevant
                 ],
-                "scope": "offline; lexical preview is not PostgreSQL ts_rank_cd",
+                "scope": (
+                    "offline; lexical preview is not PostgreSQL ts_rank_cd"
+                    if reranker
+                    else "offline lexical and cosine fusion without reranking"
+                ),
             }
         )
-        print(
-            json.dumps(
-                {"question_id": question["id"], "preview_hit": results[-1]["hybrid_preview_hit"]}
-            ),
-            flush=True,
-        )
+        if emit_progress:
+            print(
+                json.dumps(
+                    {
+                        "question_id": question["id"],
+                        "preview_hit": results[-1]["hybrid_preview_hit"],
+                    }
+                ),
+                flush=True,
+            )
     return results
 
 

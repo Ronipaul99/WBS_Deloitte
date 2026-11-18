@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { ids, setupDocumentWorkflow } from './document-workflow-mocks';
 import { ADMIN_PERMISSIONS, mockAuthenticatedUser, VIEWER_PERMISSIONS } from './auth-mocks';
+import { PERMISSIONS } from '../src/auth/permissions';
 import type { ExternalSummaryStatus } from '../src/services/workflowTypes';
 
 const requestId = '92000000-0000-4000-8000-000000000001';
@@ -14,7 +15,7 @@ function metadata(overrides: Partial<ExternalSummaryStatus> = {}): ExternalSumma
     summary_revision: null, error_code: null, error_message: null, can_retry: false, can_cancel: false, ...overrides };
 }
 
-async function setup(page: Page, submit = false) {
+async function setup(page: Page, submit = false, fakeClock = true) {
   const context = await setupDocumentWorkflow(page, { listSaved: true, stage: submit ? 'INGESTED' : 'SUMMARIZING' });
   const state = context.state;
   state.summary_id = null;
@@ -37,7 +38,7 @@ async function setup(page: Page, submit = false) {
     runtime.reads += 1;
     return route.fulfill({ status: runtime.statusCode, json: runtime.statusCode === 200 ? runtime.value : { detail: 'Synthetic read unavailable' } });
   });
-  await page.clock.install();
+  if (fakeClock) await page.clock.install();
   await page.goto('/');
   await page.getByRole('button', { name: 'Open Project Scope', exact: true }).click();
   await page.getByRole('button', { name: 'Continue original-scope.csv', exact: true }).click();
@@ -45,31 +46,51 @@ async function setup(page: Page, submit = false) {
 }
 
 test('one explicit submission shows each pending/running update and waits for imported readiness', async ({ page }, testInfo) => {
-  const { runtime } = await setup(page, true);
+  // Use the native performance timeline here. The fake clock replaces User Timing.
+  const { runtime } = await setup(page, true, false);
+  const wakeObserver = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
   runtime.value = metadata({ job_id: null, binding_state: 'PENDING', status: 'QUEUED',
     submission_state: 'SUBMIT_PENDING', progress: 0, provider_status: null });
   await page.getByRole('button', { name: 'Generate summary', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Submission pending', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Request saved. Waiting for acknowledgement', exact: true })).toBeVisible();
   expect(runtime.posts).toBe(1);
   await expect(page.getByRole('progressbar')).toHaveCount(0);
   runtime.value = metadata({ binding_state: 'WAITING_FOR_JOB', status: 'QUEUED', provider_status: null, progress: 0 });
-  await page.clock.fastForward(2_000);
-  await expect(page.getByRole('heading', { name: 'Waiting for job visibility' })).toBeVisible();
+  await wakeObserver();
+  await expect(page.getByRole('heading', { name: 'Request acknowledged. Waiting for job visibility', exact: true })).toBeVisible();
+  await expect(page.getByRole('progressbar')).toHaveCount(0);
+  expect(runtime.posts).toBe(1);
+  runtime.value = metadata({ status: 'QUEUED', provider_status: 'QUEUED', progress: 0 });
+  await wakeObserver();
+  await expect(page.getByRole('heading', { name: 'Waiting for summary worker', exact: true })).toBeVisible();
+  await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '0');
+  expect(runtime.posts).toBe(1);
   for (const progress of [0, 20, 75, 100]) {
     runtime.value = metadata({ progress, current_step: `SUMMARY:OBSERVED_${progress}` });
-    await page.clock.fastForward(5_000);
+    await wakeObserver();
     await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuenow', String(progress));
+    await expect(page.getByRole('heading', { name: 'Generating summary', exact: true })).toBeVisible();
     await expect(page.getByText(`SUMMARY:OBSERVED_${progress}`, { exact: true })).toBeVisible();
+    expect(runtime.posts).toBe(1);
   }
   await expect(page.getByText(/100% progress alone/)).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('summary-desktop.png'), fullPage: true });
   runtime.value = metadata({ status: 'COMPLETED', provider_status: 'completed', progress: 100, result_state: 'IMPORT_PENDING' });
-  await page.clock.fastForward(5_000);
-  await expect(page.getByRole('heading', { name: 'Finalizing summary' })).toBeVisible();
+  await wakeObserver();
+  await expect(page.getByRole('heading', { name: 'Generation complete. Saving summary', exact: true })).toBeVisible();
+  const measures = await page.evaluate(() => performance.getEntriesByType('measure')
+    .filter(entry => entry.name.startsWith('wbs:summary:observed-'))
+    .map(({ name, duration }) => ({ name, durationMs: duration })));
+  const phases = measures.map(({ name }) => name);
+  expect(phases).toEqual(expect.arrayContaining([
+    'wbs:summary:observed-submission', 'wbs:summary:observed-queue-wait', 'wbs:summary:observed-generation',
+  ]));
+  expect(phases).not.toContain('wbs:summary:observed-import');
+  await testInfo.attach('mocked-summary-phase-timings', { contentType: 'application/json', body: JSON.stringify(measures) });
   await expect(page.getByText(/Result import is pending/)).toBeVisible();
   await expect(page.getByRole('heading', { name: /Review project summary/i })).toHaveCount(0);
   const reads = runtime.reads;
-  await page.clock.fastForward(30_000);
+  await wakeObserver();
   await expect.poll(() => runtime.reads).toBeGreaterThan(reads);
   expect(runtime.posts).toBe(1);
   await expect(page.getByText(requestId, { exact: true })).toBeVisible();
@@ -85,6 +106,8 @@ test('read failure retains last known progress and Check status never submits ag
   runtime.statusCode = 503;
   await page.clock.fastForward(2_000);
   await expect(page.getByRole('status')).toContainText('Status read unavailable');
+  await expect(page.getByText('Last observed at', { exact: false })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Generating summary', exact: true })).toBeVisible();
   await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuetext', '20%, last known');
   runtime.statusCode = 200; runtime.value = metadata({ progress: 75 });
   await page.getByRole('button', { name: 'Check status', exact: true }).focus();
@@ -93,14 +116,26 @@ test('read failure retains last known progress and Check status never submits ag
   expect(runtime.posts).toBe(0);
 });
 
-test('bounded waiting pauses and checks the same identity', async ({ page }) => {
+test('a running summary keeps updating and measuring elapsed time for nine minutes', async ({ page }) => {
   const { runtime } = await setup(page);
-  await expect(page.getByRole('progressbar')).toBeVisible();
-  await page.clock.fastForward(120_001);
-  await expect(page.getByRole('status')).toContainText('Waiting paused');
-  runtime.value = metadata({ progress: 76 });
-  await page.getByRole('button', { name: 'Check status', exact: true }).click();
-  await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '76');
+  const progress = page.getByRole('progressbar');
+  await expect(progress).toHaveAttribute('aria-valuenow', '20');
+  for (let minute = 1; minute <= 9; minute++) {
+    runtime.value = metadata({ progress: 20 + minute });
+    await page.clock.fastForward(60_000);
+    await expect(progress).toHaveAttribute('aria-valuenow', String(20 + minute));
+  }
+  await expect(page.getByText(/Elapsed this session 9m/)).toBeVisible();
+  await page.evaluate(() => Object.defineProperty(document, 'hidden', { configurable: true, value: true }));
+  const reads = runtime.reads;
+  runtime.value = metadata({ progress: 40 });
+  await page.clock.fastForward(60_000);
+  expect(runtime.reads).toBe(reads);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect(progress).toHaveAttribute('aria-valuenow', '40');
   expect(runtime.posts).toBe(0);
 });
 
@@ -110,6 +145,9 @@ for (const [name, changes, heading] of [
   ['stale', { status: 'UNAVAILABLE', binding_state: 'STALE', result_state: 'STALE' }, 'Source or configuration changed'],
   ['unavailable', { status: 'UNAVAILABLE', binding_state: 'UNAVAILABLE', result_state: 'INVALID' }, 'Status unavailable'],
   ['ambiguous', { status: 'UNAVAILABLE', submission_state: 'SUBMISSION_UNKNOWN' }, 'Submission outcome unknown'],
+  ['rejected', { status: 'UNAVAILABLE', submission_state: 'REJECTED' }, 'Summary submission rejected'],
+  ['invalid result', { status: 'UNAVAILABLE', binding_state: 'UNAVAILABLE', result_state: 'INVALID',
+    error_code: 'SUMMARY_RESULT_CONTRACT_INVALID' }, 'Summary result could not be validated'],
   ['inconsistent completion', { provider_status: 'COMPLETED', progress: 65 }, 'Waiting for consistent completion'],
 ] as const) {
   test(`${name} stays truthful and never offers remote retry, cancellation or review`, async ({ page }) => {
@@ -157,7 +195,10 @@ test('refresh and lost browser storage recover from the saved document workflow 
 
 test('navigation aborts an outstanding read and late progress cannot reopen the workflow', async ({ page }) => {
   const { runtime } = await setup(page);
-  await expect(page.getByRole('progressbar')).toBeVisible();
+  // Wait for a polled value distinct from the saved checkpoint snapshot.
+  runtime.value = metadata({ progress: 25 });
+  await page.clock.fastForward(5_000);
+  await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '25');
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
   let entered = 0;
@@ -165,13 +206,16 @@ test('navigation aborts an outstanding read and late progress cannot reopen the 
     entered++; await held;
     await route.fulfill({ json: metadata({ progress: 99 }) }).catch(() => {});
   });
-  await page.clock.fastForward(2_000);
-  await expect.poll(() => entered).toBe(1);
-  await page.clock.fastForward(20_000);
-  expect(entered).toBe(1);
-  await page.getByRole('button', { name: 'Back to project', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Project documents', exact: true })).toBeVisible();
-  release();
+  try {
+    await page.clock.fastForward(5_000);
+    await expect.poll(() => entered).toBe(1);
+    await page.clock.fastForward(8_000);
+    expect(entered).toBe(1);
+    await page.getByRole('button', { name: 'Back to project', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Project documents', exact: true })).toBeVisible();
+  } finally {
+    release();
+  }
   await page.clock.fastForward(20_000);
   await expect(page.getByRole('heading', { name: 'Summary progress' })).toHaveCount(0);
   expect(runtime.posts).toBe(0);
@@ -184,6 +228,31 @@ test('viewer cannot submit even if stale workflow actions offer generation', asy
   await expect(page.getByRole('dialog', { name: 'Document processed successfully' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Generate summary', exact: true })).toHaveCount(0);
   expect(runtime.posts).toBe(0);
+});
+
+test('losing summary read permission while polling hides the saved status and stops further reads', async ({ page }) => {
+  const { runtime } = await setup(page);
+  await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '20');
+  await expect.poll(() => runtime.reads).toBeGreaterThan(0);
+  await mockAuthenticatedUser(page, {
+    role: 'VIEWER',
+    permissions: VIEWER_PERMISSIONS.filter(permission => permission !== PERMISSIONS.SUMMARY_READ),
+  });
+  runtime.statusCode = 403;
+  const refreshed = page.waitForResponse(response => response.url().endsWith('/api/v1/me') && response.ok());
+  await page.clock.fastForward(5_000);
+  await refreshed;
+  await expect(page.getByRole('alert')).toContainText('Summary and job read permissions are required');
+  await expect(page.getByRole('progressbar')).toHaveCount(0);
+  await expect(page.getByText(requestId, { exact: true })).toHaveCount(0);
+  await expect(page.getByText(jobId, { exact: true })).toHaveCount(0);
+  const reads = runtime.reads;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.clock.fastForward(30_000);
+  expect(runtime.reads).toBe(reads);
+  expect(runtime.posts).toBe(0);
+  await page.getByRole('button', { name: 'Back to project', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Project documents', exact: true })).toBeVisible();
 });
 
 test('poller emits each value sequentially, bounds a hung request and removes abort listeners', async ({ page }) => {
@@ -221,35 +290,89 @@ test('repeated clicks during submission produce one POST', async ({ page }) => {
   });
   const button = page.getByRole('button', { name: 'Generate summary', exact: true });
   await button.evaluate((element: HTMLButtonElement) => { element.click(); element.click(); });
-  await expect(button).toBeDisabled();
-  await expect.poll(() => attempts).toBe(1);
-  release();
+  try {
+    await expect(button).toBeDisabled();
+    await expect(page.getByRole('status').filter({ hasText: 'Submitting summary request' })).toBeVisible();
+    await expect(page.getByText('original-scope.csv', { exact: true })).toBeVisible();
+    await expect.poll(() => attempts).toBe(1);
+    expect(runtime.reads).toBe(0);
+  } finally {
+    release();
+  }
   await expect(page.getByRole('heading', { name: 'Summary progress' })).toBeVisible();
   expect(runtime.posts).toBe(1);
 });
 
-test('lost acknowledgement offers read-only recovery instead of another Generate action', async ({ page }) => {
-  const { state, runtime } = await setup(page, true);
+test('lost acknowledgement tracks the saved request after exactly one POST', async ({ page }) => {
+  const { state, calls, runtime } = await setup(page, true);
+  let posts = 0;
   await page.route(`**/documents/${ids.document}/summary?workflow_id=*`, async (route) => {
+    posts++;
     state.stage = 'SUMMARIZING'; state.allowed_actions = []; state.external_summary = metadata();
-    await route.fulfill({ status: 503, json: { detail: 'Synthetic lost acknowledgement' } });
+    await route.abort('failed');
   });
   await page.getByRole('button', { name: 'Generate summary', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('could not be confirmed');
   await expect(page.getByRole('button', { name: 'Generate summary', exact: true })).toHaveCount(0);
+  await expect(page.getByText('original-scope.csv', { exact: true })).toBeVisible();
+  expect(posts).toBe(1);
+  expect(runtime.reads).toBe(0);
+  const checkpointReads = calls.reads;
   await page.getByRole('button', { name: 'Check saved status', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Summary progress' })).toBeVisible();
-  expect(runtime.posts).toBe(0); // The one POST was intercepted by the failure fixture.
+  await expect(page.getByText(requestId, { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Generating summary', exact: true })).toBeVisible();
+  await expect.poll(() => runtime.reads).toBeGreaterThan(0);
+  expect(calls.reads).toBe(checkpointReads + 1);
+  expect(posts).toBe(1);
 });
 
-test('legacy submission and authoritative review navigation remain compatible', async ({ page }) => {
+test('a rejected POST can be retried with the same key after a saved checkpoint authorizes it', async ({ page }) => {
+  const { state, runtime } = await setup(page, true);
+  const keys: Array<string | null> = [];
+  await page.route(`**/documents/${ids.document}/summary?workflow_id=*`, async route => {
+    keys.push(await route.request().headerValue('Idempotency-Key'));
+    if (keys.length === 1) {
+      state.allowed_actions = [];
+      return route.fulfill({ status: 422, json: { detail: 'Synthetic validation rejection' } });
+    }
+    return route.fallback();
+  });
+  const generate = page.getByRole('button', { name: 'Generate summary', exact: true });
+  const check = page.getByRole('button', { name: 'Check saved status', exact: true });
+  await generate.click();
+  await expect(page.getByRole('alert')).toContainText('Summary submission was rejected');
+  await expect(generate).toHaveCount(0);
+  await check.click();
+  await expect(page.getByRole('alert')).toContainText('does not currently allow another summary request');
+  expect(keys).toHaveLength(1);
+  await expect(generate).toHaveCount(0);
+  state.allowed_actions = ['start_summary'];
+  await check.click();
+  await expect(generate).toBeEnabled();
+  await generate.click();
+  await expect(page.getByRole('heading', { name: 'Summary progress' })).toBeVisible();
+  expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+  expect(keys).toEqual([keys[0], keys[0]]);
+  expect(runtime.posts).toBe(1);
+});
+
+test('accepted legacy submission can recover a failed checkpoint lookup and open review', async ({ page }) => {
   const { state, legacy } = await setup(page, true);
+  await expect(page.getByRole('button', { name: 'Generate summary', exact: true })).toBeVisible();
+  let posts = 0;
+  let checkpointReads = 0;
+  await page.route(`**/document-workflows/${ids.workflow}`, route => {
+    checkpointReads++;
+    return checkpointReads === 1 ? route.fulfill({ status: 404, json: {} }) : route.fallback();
+  });
   await page.route(`**/documents/${ids.document}/summary?workflow_id=*`, async (route) => {
-    await route.fulfill({ status: 202, json: { id: jobId, tenant_id: ids.tenant, project_id: ids.project,
-      job_type: 'DOCUMENT_SUMMARY', status: 'IN_PROGRESS', progress: 0 } });
+    posts++;
     state.stage = 'SUMMARY_REVIEW'; state.resume_screen = 'doc_summary';
     state.summary_id = '50000000-0000-0000-0000-000000000001';
     state.allowed_actions = ['edit_summary'];
+    await route.fulfill({ status: 202, json: { id: jobId, tenant_id: ids.tenant, project_id: ids.project,
+      job_type: 'DOCUMENT_SUMMARY', status: 'IN_PROGRESS', progress: 0 } });
   });
   // Override the broad Step 3 status-only fixture for a legacy summary read.
   await page.route(`**/documents/${ids.document}/summary`, (route) => route.fulfill({ json: {
@@ -258,7 +381,10 @@ test('legacy submission and authoritative review navigation remain compatible', 
     created_at: '2026-10-28T10:00:00Z', updated_at: '2026-10-28T10:00:00Z',
   } }));
   await page.getByRole('button', { name: 'Generate summary', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Summary submission was accepted');
+  await page.getByRole('button', { name: 'Check saved status', exact: true }).click();
   await expect(page.getByRole('heading', { name: /Review project summary/i })).toBeVisible();
+  expect(posts).toBe(1);
   expect(legacy.generationPayload).toBeNull();
 });
 
@@ -309,7 +435,7 @@ test('browser traffic and stored navigation hints contain no upstream headers or
 });
 
 test('opening a different document rejects the previous delayed update', async ({ page }) => {
-  const { state } = await setup(page);
+  const { state, runtime } = await setup(page);
   const documentId = '20000000-0000-0000-0000-000000000002';
   const workflowId = '21000000-0000-4000-8000-000000000002';
   const otherRequest = '92000000-0000-4000-8000-000000000002';
@@ -338,4 +464,5 @@ test('opening a different document rejects the previous delayed update', async (
   await expect(page.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '5');
   await expect(page.getByText(otherRequest, { exact: true })).toBeVisible();
   await expect(page.getByText(requestId, { exact: true })).toHaveCount(0);
+  expect(runtime.posts).toBe(0);
 });

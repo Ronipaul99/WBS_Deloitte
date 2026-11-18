@@ -1,3 +1,5 @@
+import type { SummaryTiming } from './summaryTiming';
+
 export type ProcessingStatus = 'QUEUED' | 'IN_PROGRESS' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
 
 export interface ProjectResponse {
@@ -219,6 +221,7 @@ export interface WorkflowSession {
   validationId: string | null;
   workflowId?: string;
   recovery?: WorkflowState;
+  summaryReview?: { summary: StructuredSummaryResponse; timing: SummaryTiming };
 }
 
 export type WorkflowStage = 'DOCUMENT_READY' | 'INGESTING' | 'INGESTED' | 'SUMMARIZING'

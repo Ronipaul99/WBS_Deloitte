@@ -284,7 +284,7 @@ function WorkspaceApp({
   const [selectedWbsVersionId, setSelectedWbsVersionId] = useState<string | null>(null);
   const reviewNavigationGuard = useRef<((proceed: () => void) => void) | null>(null);
   const [currentScreen, setCurrentScreen] = useState<ScreenType>('create');
-  const [workflow, setWorkflow] = useState<WorkflowSession | null>(null);
+  const [workflow, setWorkflow] = useState<(WorkflowSession & { fromCompletion?: boolean }) | null>(null);
   const [settingsSection, setSettingsSection] = useState<AccountSettingsSection>(
     directMemberRoute ? 'members' : 'profile',
   );
@@ -300,6 +300,30 @@ function WorkspaceApp({
 
   const canCreateProject = can(PERMISSIONS.PROJECT_CREATE);
   const canCreateWbs = can(PERMISSIONS.DOCUMENT_UPLOAD) && can(PERMISSIONS.DOCUMENT_PROCESS);
+
+  useEffect(() => {
+    if (!workflow?.fromCompletion || currentScreen !== workflow.recovery?.resume_screen
+      || activeTab !== 'projects' || projectScreen !== 'wbs') return;
+    const main = document.querySelector('main.app-main-content');
+    if (!main) return;
+    const focusDestination = () => {
+      // The completion dialog selects its own authorized action.
+      if (main.querySelector('dialog')) return true;
+      const target = main.querySelector<HTMLElement>('h1, h2, [role="alert"] button')
+        ?? main.querySelector<HTMLElement>('button.workflow-back');
+      if (!target) return false;
+      if (!target.matches('button')) target.tabIndex = -1;
+      target.focus();
+      return true;
+    };
+    if (focusDestination()) return;
+    // Review and result headings mount after their content has loaded.
+    const observer = new MutationObserver(() => {
+      if (document.activeElement !== document.body || focusDestination()) observer.disconnect();
+    });
+    observer.observe(main, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [activeTab, projectScreen, currentScreen, workflow]);
 
   useEffect(() => {
     const stored = readWorkflowContext(activeTenant.id);
@@ -382,10 +406,10 @@ function WorkspaceApp({
   };
 
   // 1. Step 1 (Upload) -> Step 2 (Document Processing Stepper)
-  const handleWorkflowStarted = (session: WorkflowSession) => {
+  const handleWorkflowStarted = (session: WorkflowSession, fromCompletion = false) => {
     saveWorkflowContext(activeTenant.id, session);
     setSelectedProject(session.project);
-    setWorkflow(session);
+    setWorkflow(fromCompletion ? { ...session, fromCompletion } : session);
     setCurrentScreen(session.recovery?.resume_screen ?? 'doc_processing');
   };
 
@@ -683,6 +707,7 @@ function WorkspaceApp({
         }
         return (
           <ProcessingProjectDocumentScreen
+            key={`${activeTenant.id}:${workflow.project.id}:${workflow.document.id}:${workflow.workflowId ?? 'legacy'}:${workflow.ingestionJobId}:${workflow.processingRunId}`}
             tenantId={activeTenant.id}
             jobId={workflow.ingestionJobId}
             processingRunId={workflow.processingRunId}
@@ -690,21 +715,48 @@ function WorkspaceApp({
             template={workflow.template}
             initialStatus={workflow.initialIngestionStatus}
             onBack={handleLeaveProcessing}
-            onContinue={workflow.workflowId ? () => void handleLoadSavedWorkflow(workflow.workflowId!) : undefined}
+            onOpenCurrent={async (current, signal) => {
+              const context = { tenantId: activeTenant.id, projectId: workflow.project.id };
+              const session = await restoreWorkflow(activeTenant.id, workflow.workflowId
+                ? { ...context, version: 2, workflowId: workflow.workflowId }
+                : { ...context, version: 1, documentId: workflow.document.id, templateId: workflow.template?.id ?? null,
+                  ingestionJobId: current.job_id, processingRunId: current.processing_run_id }, signal);
+              if (signal.aborted || session.document.id !== workflow.document.id || session.project.id !== workflow.project.id
+                || session.ingestionJobId !== current.job_id || session.processingRunId !== current.processing_run_id) return false;
+              handleWorkflowStarted(session);
+              return true;
+            }}
+            onContinue={workflow.workflowId ? async (signal, replacement) => {
+              const session = await resumeWorkflow(activeTenant.id, workflow.workflowId!, signal);
+              if (signal.aborted || session.project.id !== workflow.project.id || session.document.id !== workflow.document.id
+                || !session.ingestionJobId || !session.processingRunId) return 'unavailable';
+              const jobId = replacement?.jobId ?? workflow.ingestionJobId;
+              const runId = replacement?.runId ?? workflow.processingRunId;
+              if (session.ingestionJobId !== jobId || session.processingRunId !== runId) {
+                return { jobId: session.ingestionJobId, runId: session.processingRunId };
+              }
+              if (!replacement && session.recovery?.resume_screen === 'doc_processing') return 'unavailable';
+              handleWorkflowStarted(session, true);
+              return 'opened';
+            } : undefined}
           />
         );
       }
 
       if (currentScreen === 'doc_summary') {
+        const external = workflow.recovery?.external_summary;
         return (
-          <ReviewProjectSummaryScreen key={`${activeTenant.id}:${workflow.document.id}:${workflow.workflowId ?? 'legacy'}`}
+          <ReviewProjectSummaryScreen
+            key={`${activeTenant.id}:${workflow.project.id}:${workflow.document.id}:${workflow.workflowId ?? 'legacy'}:${workflow.processingRunId}:${external?.request_id}:${external?.job_id}:${external?.summary_id}:${external?.summary_revision}`}
             tenantId={activeTenant.id}
             project={workflow.project}
             document={workflow.document}
             template={workflow.template}
             workflowId={workflow.workflowId}
             navigationGuardRef={reviewNavigationGuard}
-            expectedExternal={workflow.recovery?.external_summary}
+            expectedExternal={external}
+            initialCheckpoint={workflow.fromCompletion || workflow.summaryReview ? workflow.recovery : undefined}
+            initialReview={workflow.summaryReview}
             onProceedToAnalyze={handleProceedToAnalyze}
             onDiscard={handleBackToUpload}
           />
