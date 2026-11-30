@@ -415,7 +415,13 @@ function WorkspaceApp({
 
   const handleLoadSavedWorkflow = async (workflowId: string, signal?: AbortSignal) => {
     try {
-      const session = await resumeWorkflow(activeTenant.id, workflowId, signal);
+      const session = await resumeWorkflow(activeTenant.id, workflowId, signal).catch((reason: unknown) => {
+        if (signal && !signal.aborted && reason instanceof ApiError
+          && reason.status === 503 && reason.code === 'WORKFLOW_STORAGE_UNAVAILABLE') {
+          return resumeWorkflow(activeTenant.id, workflowId, signal);
+        }
+        throw reason;
+      });
       if (signal?.aborted) return false;
       handleWorkflowStarted(session);
       setActiveTab('projects');
@@ -429,17 +435,16 @@ function WorkspaceApp({
   };
 
   // 3. Step 3 (Review Summary) -> Step 4 (Decomposition Pipeline Analysis)
-  const handleProceedToAnalyze = (generationJobId: string, summaryId: string) => {
-    setWorkflow((current) => current ? { ...current, generationJobId, summaryId } : current);
+  const handleProceedToAnalyze = (generationJobId: string, summaryId: string, workflowId?: string | null) => {
+    setWorkflow((current) => current ? { ...current, generationJobId, summaryId,
+      workflowId: workflowId ?? current.workflowId } : current);
     setCurrentScreen('analyzing');
   };
 
   // 4. Step 4 (Pipeline Analysis Complete) -> Step 5 (WBS Result Screen)
-  const handleAnalysisComplete = (wbsVersionId: string) => {
-    if (workflow?.workflowId) {
-      void handleLoadSavedWorkflow(workflow.workflowId);
-      return;
-    }
+  const handleAnalysisComplete = async (wbsVersionId: string) => {
+    if (workflow?.workflowId && await handleLoadSavedWorkflow(workflow.workflowId)) return;
+    setRestoreError(null);
     setWorkflow((current) => current ? { ...current, wbsVersionId } : current);
     setTargetResultTab('structure');
     setCurrentScreen('results');
@@ -469,13 +474,12 @@ function WorkspaceApp({
       workflowId: workflow.workflowId,
       regenerate: Boolean(workflow.workflowId),
     });
-    if (job.workflow_id) {
-      await handleLoadSavedWorkflow(job.workflow_id);
-      return;
-    }
+    if (job.workflow_id && await handleLoadSavedWorkflow(job.workflow_id)) return;
+    setRestoreError(null);
     setWorkflow((current) => current ? {
       ...current,
       generationJobId: job.id,
+      workflowId: job.workflow_id ?? current.workflowId,
       wbsVersionId: null,
       validationId: null,
     } : current);
@@ -755,7 +759,7 @@ function WorkspaceApp({
             workflowId={workflow.workflowId}
             navigationGuardRef={reviewNavigationGuard}
             expectedExternal={external}
-            initialCheckpoint={workflow.fromCompletion || workflow.summaryReview ? workflow.recovery : undefined}
+            initialCheckpoint={workflow.recovery}
             initialReview={workflow.summaryReview}
             onProceedToAnalyze={handleProceedToAnalyze}
             onDiscard={handleBackToUpload}
@@ -777,8 +781,10 @@ function WorkspaceApp({
             tenantId={activeTenant.id}
             jobId={workflow.generationJobId}
             projectName={workflow.project.name}
+            canFinalize={can(PERMISSIONS.WBS_GENERATE)}
             onAnalysisComplete={handleAnalysisComplete}
             onCancel={handleBackToUpload}
+            onLeave={handleBackToProject}
           />
         );
       }

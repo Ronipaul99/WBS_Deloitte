@@ -332,7 +332,12 @@ async def resume_state(
         if external is not None
         else await _linked_job(db, workflow, workflow.summary_job_id, JobType.DOCUMENT_SUMMARY)
     )
+    from app.services import external_wbs
+
     generation = await _linked_job(db, workflow, workflow.generation_job_id, JobType.WBS_GENERATION)
+    generation_status = (
+        await external_wbs.read_status(db, generation, get_settings()) if generation else None
+    )
     version = None
     if workflow.wbs_version_id:
         version = await db.scalar(
@@ -376,14 +381,16 @@ async def resume_state(
         failed_stage = "summary" if summary_job.status in STOPPED else None
     if version:
         stage, screen = "WBS_READY", "results"
-    if generation and generation.status in ACTIVE | STOPPED:
-        stage = "GENERATING" if generation.status in ACTIVE else generation.status
-        screen = "analyzing" if generation.status in ACTIVE else "checkpoint"
-        active_job = generation
-        failed_stage = "generation" if generation.status in STOPPED else None
-    elif generation and generation.status == "COMPLETED" and version is None:
+    if generation_status and generation_status.status in ACTIVE | STOPPED:
+        stage = "GENERATING" if generation_status.status in ACTIVE else generation_status.status
+        screen = "analyzing" if generation_status.status in ACTIVE else "checkpoint"
+        active_job = generation_status
+        failed_stage = "generation" if generation_status.status in STOPPED else None
+    elif generation_status and generation_status.status == "COMPLETED" and version is None:
         raise inconsistent()
-    if validation and not stale and not (generation and generation.status in ACTIVE | STOPPED):
+    if validation and not stale and not (
+        generation_status and generation_status.status in ACTIVE | STOPPED
+    ):
         stage = (
             "VALIDATING"
             if validation.status in ACTIVE
@@ -429,7 +436,17 @@ async def resume_state(
     if Permission.WBS_GENERATE in permissions and stage == "SUMMARY_APPROVED":
         actions.append("start_generation")
     if Permission.JOB_MANAGE in permissions and failed_stage:
-        actions.append("retry")
+        if failed_stage == "generation" and generation_status.execution_backend:
+            if (
+                get_settings().external_wbs_enabled
+                and Permission.WBS_GENERATE in permissions
+                and generation_status.restart_allowed
+            ):
+                actions.append("retry")
+            else:
+                actions.append("check_generation")
+        else:
+            actions.append("retry")
     if version and Permission.WBS_READ in permissions:
         actions.append("view_wbs")
     if version and Permission.WBS_UPDATE in permissions:
@@ -450,7 +467,7 @@ async def resume_state(
         and workflow.processing_run_id == document.current_processing_run_id
         and ingestion_compatible
     )
-    if external is not None and generation is None:
+    if external is not None and generation is None and not get_settings().external_wbs_enabled:
         actions = [action for action in actions if action not in {"start_generation", "retry"}]
     external_blocks_review = (
         external is not None and generation is None and not external_review_ready

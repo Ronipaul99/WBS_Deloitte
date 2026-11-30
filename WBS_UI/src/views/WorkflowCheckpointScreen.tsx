@@ -106,6 +106,7 @@ export default function WorkflowCheckpointScreen({ tenantId, state, onResumed, o
     setBusyAction(action);
     setError(null);
     let summaryAccepted = false;
+    let nextWorkflowId = state.workflow_id;
     try {
       if (action === 'start_ingestion' || (action === 'retry' && state.failed_stage === 'ingestion')) {
         await startIngestion(tenantId, state.document_id);
@@ -125,17 +126,21 @@ export default function WorkflowCheckpointScreen({ tenantId, state, onResumed, o
           setSubmission(result);
           return;
         }
-      } else if (action === 'start_generation' && state.summary_id) {
-        await startGeneration(tenantId, state.project_id, {
+      } else if (state.summary_id && (action === 'start_generation' || (
+        action === 'retry' && state.failed_stage === 'generation' && state.job?.execution_backend === 'external_wbs'
+      ))) {
+        const job = await startGeneration(tenantId, state.project_id, {
           documentId: state.document_id, summaryId: state.summary_id, templateId: state.template?.id ?? null,
           workflowId: state.workflow_id, expectedRevision: state.checkpoint_revision,
-        });
+          summaryRevision: state.summary_revision ?? undefined, regenerate: action === 'retry',
+        }, controller.signal);
+        nextWorkflowId = job.workflow_id ?? state.workflow_id;
       } else if (action === 'retry' && state.failed_stage === 'validation' && state.wbs_version_id) {
         await startValidation(tenantId, state.wbs_version_id, undefined, true);
       } else if (action === 'retry' && state.job) {
         await retryJob(tenantId, state.job.id);
       }
-      const next = await getWorkflow(tenantId, state.workflow_id, controller.signal);
+      const next = await getWorkflow(tenantId, nextWorkflowId, controller.signal);
       if (controller.signal.aborted) return;
       if (recoveringSummary) {
         if (next.project_id !== state.project_id || next.document_id !== state.document_id
@@ -180,6 +185,7 @@ export default function WorkflowCheckpointScreen({ tenantId, state, onResumed, o
   const labels: Record<string, string> = {
     start_ingestion: 'Start document processing', start_summary: 'Generate summary',
     start_generation: 'Generate WBS', retry: 'Retry failed step',
+    check_generation: 'Check generation status',
   };
   const complete = state.stage === 'INGESTED' && !state.source_requires_processing;
   const showStartSummary = !submissionNeedsCheck && canStartSummary(state);

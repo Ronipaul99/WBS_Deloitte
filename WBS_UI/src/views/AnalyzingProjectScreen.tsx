@@ -11,6 +11,7 @@ import {
   cancelJob,
   getJob,
 } from '../services/jobsApi';
+import { importGenerationResult } from '../services/generationsApi';
 import { pollResource } from '../services/polling';
 import { presentGenerationJob } from '../services/workflowPresentation';
 import type { JobStatusResponse, StepStatus } from '../services/workflowTypes';
@@ -20,23 +21,28 @@ interface AnalyzingProjectScreenProps {
   tenantId: string;
   jobId: string;
   projectName: string;
+  canFinalize?: boolean;
   onAnalysisComplete?: (wbsVersionId: string) => void;
   onError?: (errorDetails: string) => void;
   onCancel?: () => void;
+  onLeave?: () => void;
 }
 
 export default function AnalyzingProjectScreen({
   tenantId,
   jobId,
   projectName,
+  canFinalize = true,
   onAnalysisComplete,
   onError,
   onCancel,
+  onLeave,
 }: AnalyzingProjectScreenProps) {
   const [jobData, setJobData] = useState<JobStatusResponse | null>(null);
   const [isFatalError, setIsFatalError] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [retryTrigger, setRetryTrigger] = useState<number>(0);
+  const [externalJob, setExternalJob] = useState(false);
 
   const isMissingJobId = !jobId || jobId.trim() === '';
 
@@ -61,10 +67,14 @@ export default function AnalyzingProjectScreen({
       try {
         const job = await pollResource({
           signal: controller.signal,
+          timeoutMs: 45 * 60_000,
           request: async (signal) => {
             const nextJob = await getJob(tenantId, jobId, signal);
+            if (signal.aborted) throw signal.reason;
+            setExternalJob(nextJob.execution_backend === 'external_wbs');
             setJobData(presentGenerationJob(nextJob, projectName));
-            return nextJob;
+            return nextJob.result_ready && canFinalize
+              ? importGenerationResult(tenantId, jobId, signal) : nextJob;
           },
           isTerminal: (value) => ['COMPLETED', 'FAILED', 'CANCELLED'].includes(value.status),
         });
@@ -91,7 +101,7 @@ export default function AnalyzingProjectScreen({
     };
     void run();
     return () => controller.abort();
-  }, [isMissingJobId, jobId, projectName, retryTrigger, tenantId]);
+  }, [canFinalize, isMissingJobId, jobId, projectName, retryTrigger, tenantId]);
 
   const handleManualRetry = () => {
     setIsFatalError(false);
@@ -100,10 +110,16 @@ export default function AnalyzingProjectScreen({
   };
 
   const handleCancel = async () => {
-    try {
-      await cancelJob(tenantId, jobId);
-    } catch {
-      // The workspace is still cleared if the server job already became terminal.
+    if (externalJob && onLeave) {
+      onLeave();
+      return;
+    }
+    if (!externalJob) {
+      try {
+        await cancelJob(tenantId, jobId);
+      } catch {
+        // The job may have become terminal before cancellation.
+      }
     }
     onCancel?.();
   };
@@ -183,7 +199,7 @@ export default function AnalyzingProjectScreen({
               onClick={handleCancel}
               className="wbs-btn-secondary"
             >
-              Cancel & Return
+              {externalJob ? 'Return to Workspace' : 'Cancel & Return'}
             </button>
           )}
 
@@ -232,7 +248,7 @@ export default function AnalyzingProjectScreen({
               onClick={handleCancel}
               className="wbs-cancel-btn"
             >
-              <ArrowLeft size={14} /> Cancel Analysis
+              <ArrowLeft size={14} /> {externalJob ? 'Return to Workspace' : 'Cancel Analysis'}
             </button>
           )}
         </div>
@@ -285,7 +301,8 @@ export default function AnalyzingProjectScreen({
                   </div>
 
                   {isInProgress && typeof progressVal === 'number' && (
-                    <div className="wbs-step-progress-track">
+                    <div className="wbs-step-progress-track" role="progressbar"
+                      aria-label={step.title} aria-valuenow={progressVal} aria-valuemin={0} aria-valuemax={100}>
                       <div
                         className="wbs-step-progress-fill"
                         style={{ width: `${progressVal}%` }}

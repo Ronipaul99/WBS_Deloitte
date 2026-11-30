@@ -68,6 +68,8 @@ export interface JobResponse {
   result_payload: Record<string, unknown>;
   created_at: string;
   updated_at: string;
+  execution_backend?: 'external_wbs' | null;
+  result_ready?: boolean;
 }
 
 export type IngestionStage =
@@ -161,8 +163,8 @@ export interface StructuredSummaryResponse extends Omit<LegacySummaryResponse, '
   };
   provenance: { request_id: string; job_id: string; processing_run_id: string;
     result_digest: string; imported_revision: number };
-  capabilities: { structured_review_available: true; can_generate_wbs: false;
-    reason: 'REQUIREMENTS_CONTRACT_UNAVAILABLE' };
+  capabilities: { structured_review_available: true; can_generate_wbs: boolean;
+    reason: 'REQUIREMENTS_CONTRACT_UNAVAILABLE' | null };
 }
 export type SummaryResponse = LegacySummaryResponse | StructuredSummaryResponse;
 export interface StructuredSummaryPatch {
@@ -446,6 +448,8 @@ export interface WbsResultPayload {
   aiInsights: AiInsightItem[];
   unmappedRequirements: UnmappedRequirement[];
   wbsTree: WbsNode[];
+  generatedExternally?: boolean;
+  generationReview?: 'partial' | 'required';
 }
 
 export interface ValidationCheckItem {

@@ -36,7 +36,9 @@ def processing_identity(*, chunker_version: str = "1.0.0") -> ProcessingIdentity
     )
 
 
-def embedding_result(count: int = 2) -> EmbeddingBatchResult:
+def embedding_result(
+    count: int = 2, *, token_counts: tuple[int, ...] | None = None
+) -> EmbeddingBatchResult:
     policy = ChunkingPolicy(
         target_tokens=60,
         overlap_tokens=10,
@@ -64,7 +66,7 @@ def embedding_result(count: int = 2) -> EmbeddingBatchResult:
         chunk = CanonicalChunk(
             ordinal=ordinal,
             content=content,
-            token_count=8,
+            token_count=8 if token_counts is None else token_counts[ordinal],
             chunk_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
             source_references=(reference,),
             heading_path=("Scope",),

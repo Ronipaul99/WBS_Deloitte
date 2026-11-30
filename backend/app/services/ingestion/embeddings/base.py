@@ -162,9 +162,18 @@ def embed_canonical_chunks(
     if tuple(chunk.ordinal for chunk in collected) != tuple(range(len(collected))):
         raise EmbeddingError(EmbeddingErrorCode.DOCUMENT_EMBEDDING_FAILED)
 
-    vectors = tuple(provider.embed_documents(tuple(chunk.content for chunk in collected)))
-    if len(vectors) != len(collected):
+    input_order = sorted(
+        range(len(collected)),
+        key=lambda index: (collected[index].token_count, collected[index].ordinal),
+    )
+    ordered_vectors = tuple(
+        provider.embed_documents(tuple(collected[index].content for index in input_order))
+    )
+    if len(ordered_vectors) != len(collected):
         raise EmbeddingError(EmbeddingErrorCode.EMBEDDING_OUTPUT_INVALID)
+    vectors = list(ordered_vectors)
+    for index, vector in zip(input_order, ordered_vectors, strict=True):
+        vectors[index] = vector
     metadata = EmbeddingMetadata(
         provider_name=provider.provider_name,
         model_name=provider.model_name,

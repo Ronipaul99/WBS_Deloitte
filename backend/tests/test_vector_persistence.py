@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from uuid import UUID, uuid4
 
 import pytest
@@ -27,7 +27,12 @@ from app.models.domain import (
     Tenant,
     User,
 )
-from app.services.ingestion.embeddings.base import EmbeddingBatchResult, EmbeddingMetadata
+from app.services.ingestion.embeddings.base import (
+    EmbeddingBatchResult,
+    EmbeddingMetadata,
+    EmbeddingPolicy,
+    embed_canonical_chunks,
+)
 from app.services.ingestion.errors import PersistenceError, PersistenceErrorCode
 from app.services.ingestion.repository import (
     PersistenceScope,
@@ -207,6 +212,100 @@ async def test_staged_batches_activate_atomically_and_duplicate_delivery_is_idem
         counts,
     )
     assert reactivated.activated is False
+
+
+@pytest.mark.asyncio
+async def test_length_order_resumes_ordinal_stage_without_exposing_partial_run(
+    persistence_context, monkeypatch
+) -> None:
+    sessions, repository, scope = persistence_context
+    ordinal_result = embedding_result(3, token_counts=(21, 3, 12))
+    counts = processing_counts(ordinal_result)
+    first_identity = processing_identity()
+    first = await repository.create_or_resolve_run(scope, first_identity, counts)
+    await repository.stage_embeddings(scope, first.run_id, ordinal_result, first_identity)
+    await repository.activate_run(scope, first.run_id, ordinal_result, first_identity, counts)
+    previous_chunks = await repository.load_active_ordered_chunks(scope.document_scope)
+
+    candidate_identity = processing_identity(chunker_version="2.0.0")
+    candidate = await repository.create_or_resolve_run(scope, candidate_identity, counts)
+    stage_batch = repository._stage_batch
+
+    async def interrupt_second_batch(scope, run_id, records, identity, expected_count):
+        if records[0].ordinal == 1:
+            raise PersistenceError(PersistenceErrorCode.DOCUMENT_PERSISTENCE_UNAVAILABLE)
+        return await stage_batch(scope, run_id, records, identity, expected_count)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, "_stage_batch", interrupt_second_batch)
+        with pytest.raises(PersistenceError) as interrupted:
+            await repository.stage_embeddings(
+                scope, candidate.run_id, ordinal_result, candidate_identity
+            )
+        assert interrupted.value.code is PersistenceErrorCode.DOCUMENT_PERSISTENCE_UNAVAILABLE
+
+    assert await repository.load_active_ordered_chunks(scope.document_scope) == previous_chunks
+    async with sessions() as session:
+        candidate_ordinals = await session.scalars(
+            select(DocumentChunk.ordinal).where(DocumentChunk.processing_run_id == candidate.run_id)
+        )
+        assert candidate_ordinals.all() == [0]
+
+    chunks = tuple(item.chunk for item in ordinal_result.items)
+    vectors = {item.chunk.content: item.vector for item in ordinal_result.items}
+
+    class Provider:
+        provider_name = ordinal_result.metadata.provider_name
+        model_name = ordinal_result.metadata.model_name
+        model_revision = ordinal_result.metadata.model_revision
+        dimensions = ordinal_result.metadata.dimensions
+        formatting_version = ordinal_result.metadata.formatting_version
+
+        def embed_documents(self, texts):
+            assert tuple(texts) == (chunks[1].content, chunks[2].content, chunks[0].content)
+            return tuple(vectors[text] for text in texts)
+
+    length_result = embed_canonical_chunks(chunks, provider=Provider(), policy=EmbeddingPolicy())
+    resumed = await repository.create_or_resolve_run(scope, candidate_identity, counts)
+    assert (resumed.run_id, resumed.resolution) == (candidate.run_id, RunResolution.RESUMED)
+    staged = await repository.stage_embeddings(
+        scope, resumed.run_id, length_result, candidate_identity
+    )
+    assert (staged.inserted_count, staged.reused_count) == (2, 1)
+    reconciled = await repository.reconcile_run(
+        scope, resumed.run_id, length_result, candidate_identity
+    )
+    assert (reconciled.persisted_count, reconciled.first_ordinal, reconciled.last_ordinal) == (
+        3,
+        0,
+        2,
+    )
+    retry = await repository.stage_embeddings(
+        scope, resumed.run_id, length_result, candidate_identity
+    )
+    assert (retry.inserted_count, retry.reused_count) == (0, 3)
+    assert await repository.load_active_ordered_chunks(scope.document_scope) == previous_chunks
+    activated = await repository.activate_run(
+        scope, resumed.run_id, length_result, candidate_identity, counts
+    )
+    assert activated.activated
+    active_chunks = await repository.load_active_ordered_chunks(scope.document_scope)
+    for active, original in zip(active_chunks, ordinal_result.items, strict=True):
+        assert active.processing_run_id == resumed.run_id
+        assert active.ordinal == original.ordinal
+        assert active.content == original.chunk.content
+        assert active.content_sha256 == original.chunk_sha256
+        assert active.vector == original.vector
+        assert active.source_metadata["page_numbers"] == original.chunk.page_numbers
+
+    repeated = await repository.create_or_resolve_run(scope, candidate_identity, counts)
+    assert (repeated.run_id, repeated.resolution) == (candidate.run_id, RunResolution.REUSED)
+    for field in ("tenant_id", "project_id", "document_id"):
+        with pytest.raises(PersistenceError) as forbidden:
+            await repository.load_active_ordered_chunks(
+                replace(scope.document_scope, **{field: uuid4()})
+            )
+        assert forbidden.value.code is PersistenceErrorCode.DOCUMENT_PERSISTENCE_SCOPE_MISMATCH
 
 
 @pytest.mark.asyncio

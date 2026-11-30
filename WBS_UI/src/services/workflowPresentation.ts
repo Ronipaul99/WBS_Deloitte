@@ -225,6 +225,27 @@ export function presentIngestionStatus(
 
 export function presentGenerationJob(job: JobResponse, projectName: string): JobStatusResponse {
   const failed = job.status === 'FAILED' || job.status === 'CANCELLED';
+  if (job.execution_backend === 'external_wbs') {
+    return {
+      jobId: job.id,
+      overallStatus: job.status === 'COMPLETED' ? 'COMPLETED' : failed ? 'FAILED' : 'IN_PROGRESS',
+      title: 'Generating Work Breakdown Structure',
+      subtitle: projectName,
+      sideCard: {
+        title: 'Building the WBS',
+        description: 'You can return to the workspace while generation continues.',
+      },
+      steps: [{
+        id: 'generation', stepCode: 'GENERATION',
+        title: job.current_step === 'WBS:QUEUED' ? 'Queued' : job.current_step ?? 'WBS generation',
+        description: `${job.progress}% complete`,
+        status: job.status === 'COMPLETED' ? 'COMPLETED' : failed ? 'FAILED' : 'IN_PROGRESS',
+        progress: job.progress,
+      }],
+      errorMessage: job.error_message,
+      resultPayload: job.result_payload,
+    };
+  }
   return {
     jobId: job.id,
     overallStatus: job.status === 'COMPLETED' ? 'COMPLETED' : failed ? 'FAILED' : 'IN_PROGRESS',
@@ -312,15 +333,16 @@ export function summaryUpdateFromSections(
   };
 }
 
-function normalizeNode(value: unknown, indexPath: string, projectName: string, templateName: string): WbsNode {
+function normalizeNode(value: unknown, indexPath: string, projectName: string, templateName: string, generatedExternally: boolean): WbsNode {
   const source = record(value);
   const children = Array.isArray(source.children)
-    ? source.children.map((child, index) => normalizeNode(child, `${indexPath}.${index + 1}`, projectName, templateName))
+    ? source.children.map((child, index) => normalizeNode(child, `${indexPath}.${index + 1}`, projectName, templateName, generatedExternally))
     : [];
   const type = source.type === 'Phase' ? 'Phase' : 'Work Package';
   const code = stringValue(source.code, indexPath);
   const name = stringValue(source.name, `WBS item ${indexPath}`);
   const description = stringValue(source.description, `Generated scope item for ${name}.`);
+  const evidence = record(source.evidence);
   return {
     id: stringValue(source.id, `node-${indexPath}`),
     code,
@@ -332,10 +354,10 @@ function normalizeNode(value: unknown, indexPath: string, projectName: string, t
     confidence: numberValue(source.confidence, 0),
     isAiAdded: source.isAiAdded === true,
     description,
-    evidence: {
-      text: stringValue(record(source.evidence).text, description),
-      document: stringValue(record(source.evidence).document, projectName),
-      section: stringValue(record(source.evidence).section, `WBS ${code}`),
+    evidence: generatedExternally && typeof evidence.text !== 'string' ? undefined : {
+      text: stringValue(evidence.text, description),
+      document: stringValue(evidence.document, projectName),
+      section: stringValue(evidence.section, `WBS ${code}`),
     },
     children,
   };
@@ -368,6 +390,10 @@ export function presentWbs(
   template: TemplateResponse | null,
 ): WbsResultPayload {
   const coverage = scopeCoverage(version.scope_coverage);
+  const review = record(version.scope_coverage.external_wbs_review);
+  const generatedExternally = review.status === 'partial' || review.status === 'success';
+  const partial = review.status === 'partial' || review.discovery_complete === false;
+  const templateName = generatedExternally ? 'Generated from project scope' : template?.name;
   const rawUnmapped = Array.isArray(version.scope_coverage.unmappedRequirements)
     ? version.scope_coverage.unmappedRequirements
     : [];
@@ -375,11 +401,13 @@ export function presentWbs(
     versionId: version.id,
     projectId: project.id,
     projectName: project.name,
-    templateName: template?.name ?? 'Generated from project scope',
+    templateName: templateName ?? 'Generated from project scope',
     version: `Draft v${version.version_number}.0`,
     generatedDate: new Date(version.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
     breadcrumbs: ['Projects', project.name, `Version ${version.version_number}`],
     scopeCoverage: coverage,
+    generatedExternally,
+    generationReview: partial ? 'partial' : review.review_status === 'REQUIRES_HUMAN_REVIEW' ? 'required' : undefined,
     aiInsights: [],
     unmappedRequirements: rawUnmapped.map((value, index) => {
       const item = record(value);
@@ -391,7 +419,7 @@ export function presentWbs(
         reason: stringValue(item.reason, 'No matching WBS work package was found.'),
       };
     }),
-    wbsTree: version.tree.map((node, index) => normalizeNode(node, `${index + 1}.0`, project.name, template?.name ?? 'Generated baseline')),
+    wbsTree: version.tree.map((node, index) => normalizeNode(node, `${index + 1}.0`, project.name, templateName ?? 'Generated baseline', generatedExternally)),
   };
 }
 

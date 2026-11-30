@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     external_summary_job_visibility_grace_seconds: int = Field(default=60, ge=1, le=600)
     external_summary_max_result_bytes: int = Field(default=1_048_576, ge=1024, le=2_097_152)
     external_summary_import_grace_seconds: int = Field(default=300, ge=1, le=900)
+    external_wbs_enabled: bool = False
+    external_wbs_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     auto_create_tables: bool = True
     bootstrap_development_data: bool = True
     upload_root: Path = Path(".data/uploads")

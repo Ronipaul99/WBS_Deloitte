@@ -3,9 +3,11 @@
 import copy
 import json
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
+import httpx
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import select
 
 from app.core.config import get_settings
@@ -13,6 +15,7 @@ from app.db.session import SessionLocal
 from app.models.document_workflows import DocumentWorkflow
 from app.models.domain import Document, DocumentSummary, Job, TenantMembership
 from app.services import external_summary_import as importer
+from app.services import external_wbs_transport
 from tests.test_document_deduplication_api import get_state
 from tests.test_document_deduplication_api import workspace as workspace
 from tests.test_external_summary_import import complete as complete
@@ -41,6 +44,130 @@ def patch(content="Edited caf\u00e9 text. [1]", revision=1, **changes):
 
 def approval(revision):
     return {"format": "external_summary_v1", "expected_revision": revision}
+
+
+async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
+    client, workspace, draft, monkeypatch
+):
+    created, _, _, _, summary_id, summary_path = draft
+    settings = get_settings()
+    monkeypatch.setattr(settings, "external_wbs_enabled", True)
+    monkeypatch.setattr(settings, "external_wbs_api_key", SecretStr("synthetic-wbs-service-key"))
+    document_id = UUID(created["document_id"])
+    initial = get_state(client, workspace, created["workflow_id"])
+    provider_id, decoy_id = uuid4(), uuid4()
+    result = {
+        "status": "partial",
+        "data": {
+            "document_id": str(document_id),
+            "project_id": initial["project_id"],
+            "processing_run_id": initial["processing_run_id"],
+            "filename": "project.pdf",
+            "review_status": "REQUIRES_HUMAN_REVIEW",
+            "nodes": [
+                {"node_id": "P.01", "parent_id": "P", "code": "P.01", "level": 1,
+                 "title": "Plan work", "description": "Plan the deliverables",
+                 "requirement_ids": ["R1"]},
+                {"node_id": "P", "parent_id": None, "code": "P", "level": 0,
+                 "title": "Project", "description": "Project root"},
+            ],
+            "scope_register": [{"requirement_id": "R1", "description": "Plan the work"}],
+            "coverage": {"discovery_complete": False, "unmapped_requirement_ids": []},
+            "unresolved_issues": ["Review the work plan."],
+        },
+    }
+    calls = []
+
+    async def provider_api(request):
+        assert request.method == "POST"
+        assert request.url.path == "/api/v3/wbs"
+        assert request.headers["X-API-Key"] == "synthetic-wbs-service-key"
+        assert request.headers["Content-Type"] == "application/json"
+        calls.append(json.loads(request.content))
+        async with SessionLocal() as db:
+            document = await db.get(Document, document_id)
+            for id_, status, progress, payload in (
+                (provider_id, "RUNNING", 100, {}),
+                (decoy_id, "COMPLETED", 100, result),
+            ):
+                db.add(Job(
+                    id=id_, tenant_id=document.tenant_id, project_id=document.project_id,
+                    created_by=document.uploaded_by, job_type="WBS_GENERATION",
+                    status=status, progress=progress, current_step="WBS:GENERATING",
+                    request_payload={"document_id": str(document_id)}, result_payload=payload,
+                ))
+            await db.commit()
+        return httpx.Response(202, json={
+            "job_id": str(provider_id), "document_id": str(document_id),
+            "job_type": "WBS_GENERATION", "status": "RUNNING",
+            "result_url": f"/api/v3/wbs/jobs/{provider_id}/result",
+        })
+
+    real_submit = external_wbs_transport.submit
+
+    async def submit(submitted_document, key):
+        mock = httpx.MockTransport(provider_api)
+        return await real_submit(submitted_document, key, transport=mock)
+
+    monkeypatch.setattr(external_wbs_transport, "submit", submit)
+    base = f"/api/v1/tenants/{workspace}"
+    generations = f"{base}/projects/{initial['project_id']}/generations"
+    request = {
+        "summary_id": str(summary_id), "document_id": str(document_id),
+        "workflow_id": created["workflow_id"], "expected_summary_revision": 1,
+    }
+    assert client.post(generations, json=request).status_code == 409
+    approved = client.post(summary_path + "/approve", json=approval(1))
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["capabilities"]["can_generate_wbs"] is True
+
+    response = client.post(generations, json=request)
+    assert response.status_code == 202, response.text
+    job = response.json()
+    assert job["execution_backend"] == "external_wbs"
+    assert job["status"] == "IN_PROGRESS" and job["progress"] == 100
+    assert job["current_step"] == "WBS:GENERATING" and job["result_ready"] is False
+    assert client.post(generations, json=request).json()["id"] == job["id"]
+    assert calls == [{"document_id": str(document_id)}]
+    path = f"{base}/jobs/{job['id']}"
+    assert client.get(f"{base}/jobs/{provider_id}").status_code == 404
+    assert client.post(path + "/cancel").status_code == 409
+    assert client.post(path + "/wbs-result").json()["status"] == "IN_PROGRESS"
+
+    async with SessionLocal() as db:
+        provider = await db.get(Job, provider_id)
+        provider.status = "COMPLETED"
+        await db.commit()
+
+    ready = client.get(path).json()
+    assert ready["status"] == "IN_PROGRESS" and ready["result_ready"] is True
+    assert ready["result_payload"] == {}
+    assert client.post(path + "/wbs-result").json()["status"] == "IN_PROGRESS"
+    async with SessionLocal() as db:
+        provider = await db.get(Job, provider_id)
+        provider.result_payload = {
+            **result, "data": {**result["data"], "processing_run_id": str(uuid4())},
+        }
+        await db.commit()
+    assert client.post(path + "/wbs-result").status_code == 422
+    assert get_state(client, workspace, created["workflow_id"])["wbs_version_id"] is None
+    async with SessionLocal() as db:
+        provider = await db.get(Job, provider_id)
+        provider.result_payload = result
+        await db.commit()
+
+    response = client.post(path + "/wbs-result")
+    assert response.status_code == 200, response.text
+    completed = response.json()
+    assert completed["status"] == "COMPLETED"
+    version_id = completed["result_payload"]["wbs_version_id"]
+    assert client.post(path + "/wbs-result").json() == completed
+    version = client.get(f"{base}/wbs/{version_id}").json()
+    assert version["tree"][0]["children"][0]["code"] == "P.01"
+    assert version["scope_coverage"]["external_wbs_review"]["status"] == "partial"
+    assert get_state(client, workspace, created["workflow_id"])["wbs_version_id"] == version_id
+    async with SessionLocal() as db:
+        assert (await db.get(Job, provider_id)).result_payload == result
 
 
 async def test_partial_edit_noop_approval_replay_and_scope(client, workspace, draft):

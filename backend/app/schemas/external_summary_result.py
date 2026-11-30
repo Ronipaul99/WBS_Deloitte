@@ -207,8 +207,10 @@ class SummaryImportProvenance(ResultContract):
 
 class SummaryCapabilities(ResultContract):
     structured_review_available: Literal[True] = True
-    can_generate_wbs: Literal[False] = False
-    reason: Literal["REQUIREMENTS_CONTRACT_UNAVAILABLE"] = "REQUIREMENTS_CONTRACT_UNAVAILABLE"
+    can_generate_wbs: bool = False
+    reason: Literal["REQUIREMENTS_CONTRACT_UNAVAILABLE"] | None = Field(
+        default="REQUIREMENTS_CONTRACT_UNAVAILABLE"
+    )
 
 
 class StructuredSummaryResponse(SummaryResponse):

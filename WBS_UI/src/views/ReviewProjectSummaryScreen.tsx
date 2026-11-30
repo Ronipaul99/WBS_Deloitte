@@ -46,7 +46,7 @@ export type ReviewProjectSummaryScreenProps = {
   initialCheckpoint?: WorkflowState;
   initialReview?: WorkflowSession['summaryReview'];
   navigationGuardRef?: RefObject<((proceed: () => void) => void) | null>;
-  onProceedToAnalyze?: (generationJobId: string, summaryId: string) => void;
+  onProceedToAnalyze?: (generationJobId: string, summaryId: string, workflowId?: string | null) => void;
   onDiscard?: () => void;
 };
 
@@ -298,30 +298,33 @@ export default function ReviewProjectSummaryScreen({
     }
   };
 
+  const structuredCanGenerate = Boolean(structured?.capabilities.can_generate_wbs && can(PERMISSIONS.WBS_GENERATE));
   const handleProceed = async () => {
-    if (structured || !canGenerateWbs || isProceeding) return;
+    if (mutationPending.current || isProceeding || (structured
+      ? !structuredCanGenerate || !structured.is_approved || dirty || conflict
+      : !canGenerateWbs)) return;
+    mutationPending.current = true;
     setIsProceeding(true);
     setSaveError(null);
+    const signal = controller.current?.signal;
     try {
-      const updated = canUpdateSummary
-        ? await updateSummary(
-          tenantId,
-          document.id,
-          summaryUpdateFromSections(data.summary, editableSections),
-        )
-        : data.summary;
-      const approved = await approveSummary(tenantId, document.id);
+      if (!structured && canUpdateSummary) {
+        await updateSummary(tenantId, document.id, summaryUpdateFromSections(data.summary, editableSections), signal);
+      }
+      const approved = structured ?? await approveSummary(tenantId, document.id, signal);
       const generation = await startGeneration(tenantId, project.id, {
         documentId: document.id,
-        summaryId: approved.id || updated.id,
+        summaryId: approved.id,
         templateId: template?.id ?? null,
         workflowId,
-      });
-      onProceedToAnalyze?.(generation.id, approved.id);
+        summaryRevision: structured?.revision,
+      }, signal);
+      if (!signal?.aborted) onProceedToAnalyze?.(generation.id, approved.id, generation.workflow_id);
     } catch (err: unknown) {
-      setSaveError(err instanceof Error ? err.message : 'Unable to approve the summary and start WBS generation.');
+      if (!signal?.aborted) setSaveError(err instanceof Error ? err.message : 'Unable to start WBS generation.');
     } finally {
-      setIsProceeding(false);
+      mutationPending.current = false;
+      if (!signal?.aborted) setIsProceeding(false);
     }
   };
 
@@ -511,7 +514,7 @@ export default function ReviewProjectSummaryScreen({
         <p>Model: {structured.structured_summary.generated_result.data.llm_model} · Question set: {structured.structured_summary.generated_result.data.question_set_id}</p>
         <p>Processing run: {structured.provenance.processing_run_id}</p>
         <p>{structured.structured_summary.generated_result.data.document_information.confidence_status}</p>
-        <p>WBS generation is unavailable: this summary has no supported requirements register.</p>
+        {!structured.capabilities.can_generate_wbs && <p>WBS generation is unavailable: this summary has no supported requirements register.</p>}
       </div>}
       {overLimit && <p role="alert">A section exceeds its saved character limit. Text is preserved; shorten it before saving.</p>}
       <div className="wbs-rev-actions-row">
@@ -540,7 +543,9 @@ export default function ReviewProjectSummaryScreen({
         )}
         {structured && <>
           {can(PERMISSIONS.SUMMARY_APPROVE) && <button type="button" className="wbs-rev-btn-save" disabled={dirty || isSaving || isProceeding || conflict || structured.is_approved} onClick={() => void handleApprove()}>{structured.is_approved ? 'Approved' : 'Approve summary'}</button>}
-          <button type="button" className="wbs-rev-btn-generate" disabled title="No supported requirements register is available.">Generate WBS</button>
+          {onProceedToAnalyze && can(PERMISSIONS.WBS_GENERATE) && <button type="button" className="wbs-rev-btn-generate"
+            disabled={!structuredCanGenerate || !structured.is_approved || dirty || isSaving || isProceeding || conflict}
+            onClick={() => void handleProceed()}>{isProceeding && structured.is_approved ? 'Starting…' : 'Generate WBS'}</button>}
         </>}
         {!structured && onProceedToAnalyze && canGenerateWbs && (
           <button type="button" disabled={isSaving || isProceeding} onClick={handleProceed} className="wbs-rev-btn-generate">

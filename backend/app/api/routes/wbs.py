@@ -72,7 +72,12 @@ async def update_wbs(
     version.tree = payload.tree
     version.revision += 1
     if payload.scope_coverage is not None:
-        version.scope_coverage = payload.scope_coverage
+        coverage = dict(payload.scope_coverage)
+        coverage.pop("external_wbs_review", None)
+        review = version.scope_coverage.get("external_wbs_review")
+        if review is not None:
+            coverage["external_wbs_review"] = review
+        version.scope_coverage = coverage
     if version.workflow_id:
         await set_local_tenant_context(db, context.tenant.id)
         await db.execute(update(DocumentWorkflow).where(

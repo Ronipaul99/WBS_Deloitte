@@ -17,8 +17,9 @@ from app.core.config import Settings, get_settings
 from app.core.permissions import Permission
 from app.db.session import get_db
 from app.models.document_workflows import DocumentWorkflow, WorkflowRequestKey
-from app.models.domain import DocumentSummary, Job, JobType
+from app.models.domain import DocumentSummary, Job, JobType, ProcessingStatus
 from app.schemas.domain import GenerationCreate, JobResponse
+from app.services import external_wbs, external_wbs_transport
 from app.services.dispatcher import dispatch_generation
 from app.services.document_content import conflict, insert_for
 from app.services.document_workflow_dispatch import enqueue_dispatch, publish_dispatch
@@ -29,6 +30,7 @@ from app.services.document_workflow_resume import (
     load_workflow,
     scoped_document,
 )
+from app.services.external_summary_review import read_structured
 
 router = APIRouter(
     prefix="/tenants/{tenant_id}/projects/{project_id}/generations",
@@ -45,7 +47,7 @@ async def create_generation(
     context: TenantContext = Depends(require_permission(Permission.WBS_GENERATE)),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
-) -> Job:
+) -> Job | JobResponse:
     await get_tenant_project(db, context.tenant.id, project_id)
     document = await get_tenant_document(db, context.tenant.id, payload.document_id)
     if payload.template_id is not None:
@@ -61,7 +63,7 @@ async def create_generation(
     await require_ready_active_run(db, context.tenant.id, document)
     if summary is None:
         raise HTTPException(status_code=404, detail="Approved summary not found.")
-    if summary.source_request_id is not None:
+    if summary.source_request_id is not None and not settings.external_wbs_enabled:
         raise HTTPException(
             409,
             detail="Structured review and a supported requirements register "
@@ -73,13 +75,24 @@ async def create_generation(
     workflow = None
     inputs = None
     regeneration_request = None
-    if settings.document_workflow_resume_enabled:
+    if settings.document_workflow_resume_enabled or settings.external_wbs_enabled:
         document = await scoped_document(db, context.tenant.id, document.id, lock=True)
         await db.refresh(summary)
         if not summary.is_approved:
             raise HTTPException(409, detail="The document summary must be approved first.")
+        if settings.external_wbs_enabled:
+            await require_ready_active_run(db, context.tenant.id, document)
+            if summary.source_request_id is not None:
+                await read_structured(db, context.tenant.id, document.id, summary)
+        if (
+            payload.expected_summary_revision is not None
+            and summary.revision != payload.expected_summary_revision
+        ):
+            raise conflict("SUMMARY_CHANGED", "The approved summary changed. Refresh first.")
         if payload.workflow_id:
-            workflow, owned = await load_workflow(db, context.tenant.id, payload.workflow_id)
+            workflow, owned = await load_workflow(
+                db, context.tenant.id, payload.workflow_id, lock=True
+            )
             if owned.id != document.id:
                 raise HTTPException(409, detail="Workflow does not belong to this document.")
         else:
@@ -105,7 +118,9 @@ async def create_generation(
                     DocumentWorkflow, regeneration_request.result_workflow_id
                 )
                 if previous_workflow and previous_workflow.generation_job_id:
-                    return await db.get(Job, previous_workflow.generation_job_id)
+                    previous = await db.get(Job, previous_workflow.generation_job_id)
+                    if previous:
+                        return await external_wbs.read_status(db, previous, settings)
         if (payload.expected_revision is not None
                 and payload.expected_revision != workflow.checkpoint_revision):
             raise conflict("WORKFLOW_CHANGED", "The saved workflow changed. Refresh first.")
@@ -115,15 +130,18 @@ async def create_generation(
             previous = await db.get(Job, workflow.generation_job_id)
             if previous is None:
                 raise conflict("WORKFLOW_STATE_INCONSISTENT", "Generation history is unavailable.")
-            if previous.status in {"QUEUED", "IN_PROGRESS"}:
-                return previous
+            previous_view = await external_wbs.read_status(db, previous, settings)
+            if previous_view.status in external_wbs.ACTIVE or previous_view.error_code in {
+                external_wbs.SUBMISSION_UNKNOWN, "WBS_JOB_UNAVAILABLE", "WBS_STATUS_INVALID",
+            }:
+                return previous_view
             if not payload.regenerate:
                 if workflow.generation_input_fingerprint != fingerprint:
                     raise conflict(
                         "GENERATION_INPUTS_CHANGED",
                         "The inputs changed. Start a new generation workflow explicitly.",
                     )
-                return previous
+                return previous_view
             workflow = DocumentWorkflow(
                 tenant_id=document.tenant_id, project_id=document.project_id,
                 document_id=document.id, template_id=payload.template_id,
@@ -131,12 +149,16 @@ async def create_generation(
             db.add(workflow)
             await db.flush()
 
+    provider_key = (
+        external_wbs_transport.api_key(settings) if settings.external_wbs_enabled else None
+    )
     job = Job(
         tenant_id=context.tenant.id,
         project_id=project_id,
         created_by=context.user.id,
         job_type=JobType.WBS_GENERATION,
-        current_step="Queued for WBS generation",
+        status=ProcessingStatus.IN_PROGRESS if provider_key else ProcessingStatus.QUEUED,
+        current_step="Submitting WBS request" if provider_key else "Queued for WBS generation",
         request_payload={
             "document_id": str(payload.document_id),
             "template_id": str(payload.template_id) if payload.template_id else None,
@@ -157,10 +179,19 @@ async def create_generation(
         workflow.template_identity = inputs["template_identity"]
         workflow.generation_input_fingerprint = digest_json(inputs)
         workflow.checkpoint_revision += 1
-        outbox_id = await enqueue_dispatch(db, workflow, kind="generation", job_id=job.id)
+        if provider_key:
+            job.request_payload = {
+                "execution_backend": external_wbs.BACKEND,
+                "document_id": str(document.id),
+                "summary_revision": summary.revision,
+            }
+        else:
+            outbox_id = await enqueue_dispatch(db, workflow, kind="generation", job_id=job.id)
         if regeneration_request:
             regeneration_request.result_workflow_id = workflow.id
     await db.commit()
+    if provider_key:
+        return await external_wbs.submit(db, job, settings, provider_key)
     await db.refresh(job)
     if outbox_id:
         await publish_dispatch(context.tenant.id, outbox_id, background_tasks)

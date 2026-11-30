@@ -700,7 +700,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
   const unmappedCount = data.unmappedRequirements?.length ?? 0;
 
   // Reliable dynamic evidence fallback so no node renders an empty card
-  const activeEvidence = selectedNode?.evidence || (selectedNode ? {
+  const activeEvidence = selectedNode?.evidence || (selectedNode && !data.generatedExternally ? {
     text: selectedNode.description || `Baseline scope requirement identified for ${selectedNode.name}.`,
     document: data.projectName || 'Project Specification Document',
     section: `Section ${selectedNode.code} Scope Clause`,
@@ -708,6 +708,11 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
 
   return (
     <div className="wbs-result-container">
+      {data.generationReview && <p className="wbs-action-error-banner" role="status">
+        {data.generationReview === 'partial'
+          ? 'Partial WBS draft. Some project scope may be missing. Review the hierarchy before use.'
+          : 'Generated WBS draft. Human review is required before use.'}
+      </p>}
       {historicalOutput && <p role="status">This saved WBS uses earlier inputs. Your saved edits are preserved. Regenerate explicitly to use the current inputs.</p>}
       {onBack && (
         <button type="button" className="project-back-button" onClick={onBack}>

@@ -177,7 +177,8 @@ export function validateSummary(value: SummaryResponse, tenantId: string, docume
     || !Array.isArray(stored.current_sections) || stored.current_sections.length > 7
     || new Set(stored.current_sections.map((s) => s.id)).size !== stored.current_sections.length
     || !stored.current_sections.every((e) => sections.some((s) => s.id === e.id && s.key === e.key && points(e.content, s.max_length)))
-    || value.capabilities?.structured_review_available !== true || value.capabilities.can_generate_wbs !== false
+    || value.capabilities?.structured_review_available !== true
+    || typeof value.capabilities.can_generate_wbs !== 'boolean'
     || !data.document_information || (data.document_information.extraction_confidence !== null
       && (typeof data.document_information.extraction_confidence !== 'number' || !Number.isFinite(data.document_information.extraction_confidence)
         || data.document_information.extraction_confidence < 0 || data.document_information.extraction_confidence > 100))) return fail();

@@ -133,6 +133,9 @@ class JobResponse(ORMModel):
     result_payload: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+    execution_backend: Literal["external_wbs"] | None = None
+    result_ready: bool = False
+    restart_allowed: bool = False
 
 
 class IngestionStatusResponse(BaseModel):
@@ -171,6 +174,7 @@ class GenerationCreate(BaseModel):
     regenerate: bool = False
     request_key: UUID | None = None
     expected_revision: int | None = Field(default=None, ge=1)
+    expected_summary_revision: int | None = Field(default=None, ge=1)
 
 
 class WbsVersionUpdate(BaseModel):

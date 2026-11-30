@@ -12,11 +12,13 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import os
 import platform
 import statistics
 import threading
 import time
+from dataclasses import asdict
 from itertools import batched
 from pathlib import Path
 from typing import NamedTuple
@@ -30,7 +32,12 @@ from app.services.ingestion.chunk_types import (
     SourceReferenceRole,
 )
 from app.services.ingestion.chunking import canonical_chunk_sha256
-from app.services.ingestion.embeddings.base import EmbeddingPolicy, embed_canonical_chunks
+from app.services.ingestion.embeddings.base import (
+    EmbeddedChunk,
+    EmbeddingPolicy,
+    EmbeddingVector,
+    embed_canonical_chunks,
+)
 from app.services.ingestion.embeddings.fastembed_provider import FastEmbedProvider
 from app.services.ingestion.tokenizer import LocalBgeTokenizer
 from app.services.ingestion.types import ExtractionMethod
@@ -282,11 +289,14 @@ def replay(case: CorpusCase, provider: TimedProvider, policy: EmbeddingPolicy, o
     started = time.perf_counter()
     try:
         if order_name == "ordinal":
+            # Reproduce the previous provider call independently of the worker's ordering.
+            returned = provider.embed_documents(tuple(chunk.content for chunk in chunks))
+            vectors = [vector.values for vector in returned]
+            if len(vectors) != len(chunks):
+                raise ValueError("Ordinal reference has an invalid vector count.")
+        else:
             embedded = embed_canonical_chunks(chunks, provider=provider, policy=policy)
             vectors = [item.vector.values for item in embedded.items]
-        else:
-            returned = provider.embed_documents(tuple(chunks[i].content for i in order))
-            vectors = [vector.values for _, vector in sorted(zip(order, returned, strict=True))]
     finally:
         elapsed = time.perf_counter() - started
         done.set()
@@ -311,13 +321,66 @@ def replay(case: CorpusCase, provider: TimedProvider, policy: EmbeddingPolicy, o
     }
 
 
+def compare_vectors(chunks, ordinal_vectors, length_vectors, dimensions):
+    from app.models.domain import DocumentChunk
+    from app.services.ingestion.repository import VectorPersistenceRepository
+
+    repository = VectorPersistenceRepository(None)
+    comparisons = []
+    for chunk, ordinal, length in zip(chunks, ordinal_vectors, length_vectors, strict=True):
+        before = repository._record(
+            EmbeddedChunk(chunk, EmbeddingVector(ordinal, dimensions=dimensions))
+        )
+        after = repository._record(
+            EmbeddedChunk(chunk, EmbeddingVector(length, dimensions=dimensions))
+        )
+        row = DocumentChunk(**asdict(before), block_type="canonical_chunk")
+        ordinal_norm = math.hypot(*ordinal)
+        length_norm = math.hypot(*length)
+        cosine = (
+            math.fsum(a * b for a, b in zip(ordinal, length, strict=True))
+            / (ordinal_norm * length_norm)
+            if ordinal_norm and length_norm
+            else None
+        )
+        comparisons.append(
+            {
+                "ordinal": chunk.ordinal,
+                "chunk_sha256": chunk.chunk_sha256,
+                "dimensions": dimensions,
+                "finite_values": all(map(math.isfinite, (*ordinal, *length))),
+                "ordinal_norm": ordinal_norm,
+                "length_norm": length_norm,
+                "cosine_similarity": cosine,
+                "raw_exact_match": ordinal == length,
+                "raw_max_component_difference": max(
+                    abs(a - b) for a, b in zip(ordinal, length, strict=True)
+                ),
+                "float32_max_component_difference": max(
+                    abs(a - b) for a, b in zip(before.embedding, after.embedding, strict=True)
+                ),
+                "persistence_exact_match": repository._row_matches(row, after),
+            }
+        )
+    return comparisons
+
+
 def evaluate_case(case, provider, policy, *, repeats, rerank):
     trials = []
     quality = {}
+    first_vectors = {}
     for repeat in range(repeats):
         orders = ("ordinal", "length") if repeat % 2 == 0 else ("length", "ordinal")
         for order_name in orders:
             vectors, timing = replay(case, provider, policy, order_name)
+            print(
+                f"{case.case_id} trial {repeat + 1} {order_name}: "
+                f"{timing['embedding_seconds']:.2f} s",
+                flush=True,
+            )
+            timing["matches_first_trial_exactly"] = vectors == first_vectors.setdefault(
+                order_name, vectors
+            )
             trials.append(timing)
             if order_name not in quality:
                 evaluations = evaluate_queries(
@@ -364,6 +427,9 @@ def evaluate_case(case, provider, policy, *, repeats, rerank):
             for order in quality
         },
         "quality": quality,
+        "vector_parity": compare_vectors(
+            case.chunks, first_vectors["ordinal"], first_vectors["length"], provider.dimensions
+        ),
         "archived_postgres_hybrid": case.archived_hybrid,
     }
 
@@ -416,6 +482,7 @@ def main():
         "model_identity": identity,
         "runtime": {
             "system": platform.platform(),
+            "architecture": platform.machine(),
             "cpu_affinity": cpus,
             "threads": args.threads,
             "batch_size": args.batch_size,

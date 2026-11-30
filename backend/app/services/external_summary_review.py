@@ -20,6 +20,7 @@ from app.schemas.domain import SummaryResponse
 from app.schemas.external_summary_result import (
     StoredExternalSummary,
     StructuredSummaryResponse,
+    SummaryCapabilities,
     SummaryImportProvenance,
 )
 from app.services.document_workflow_resume import scoped_document
@@ -124,6 +125,10 @@ async def read_structured(db, tenant_id, document_id, summary):
             **SummaryResponse.model_validate(summary).model_dump(),
             revision=summary.revision,
             structured_summary=structured,
+            capabilities=(
+                SummaryCapabilities(can_generate_wbs=True, reason=None)
+                if get_settings().external_wbs_enabled else SummaryCapabilities()
+            ),
             provenance=SummaryImportProvenance(
                 request_id=request.id,
                 job_id=request.external_job_id,

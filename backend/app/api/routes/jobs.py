@@ -11,11 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.authorization import TENANT_AUTH_RESPONSES, require_permission
 from app.api.dependencies import TenantContext
 from app.api.routes.helpers import get_tenant_job
+from app.core.config import Settings, get_settings
 from app.core.permissions import Permission
-from app.db.session import SessionLocal, get_db
+from app.db.session import SessionLocal, ensure_tenant_transaction, get_db
 from app.models.document_workflows import DocumentWorkflow
 from app.models.domain import Job, JobType, ProcessingStatus
 from app.schemas.domain import JobResponse
+from app.services import external_wbs
 from app.services.dispatcher import dispatch_generation, dispatch_summary
 from app.services.document_workflow_dispatch import enqueue_dispatch, publish_dispatch
 from app.services.document_workflow_resume import scoped_document
@@ -26,14 +28,36 @@ router = APIRouter(
 )
 
 
+async def lookup_job(db: AsyncSession, tenant_id: UUID, job_id: UUID) -> Job:
+    await ensure_tenant_transaction(db, tenant_id)
+    await reject_generic_external_access(db, tenant_id, job_id)
+    if await external_wbs.provider_row_is_bound(db, tenant_id, job_id):
+        raise HTTPException(404, detail="Job not found.")
+    return await get_tenant_job(db, tenant_id, job_id)
+
+
 @router.get("/{job_id}", response_model=JobResponse)
 async def get_job(
     job_id: UUID,
     context: TenantContext = Depends(require_permission(Permission.JOB_READ)),
     db: AsyncSession = Depends(get_db),
-) -> Job:
-    await reject_generic_external_access(db, context.tenant.id, job_id)
-    return await get_tenant_job(db, context.tenant.id, job_id)
+    settings: Settings = Depends(get_settings),
+) -> JobResponse:
+    job = await lookup_job(db, context.tenant.id, job_id)
+    return await external_wbs.read_status(db, job, settings)
+
+
+@router.post("/{job_id}/wbs-result", response_model=JobResponse)
+async def import_wbs_result(
+    job_id: UUID,
+    context: TenantContext = Depends(require_permission(Permission.WBS_GENERATE)),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> JobResponse:
+    job = await lookup_job(db, context.tenant.id, job_id)
+    view = await external_wbs.import_result(db, job, settings)
+    await db.commit()
+    return view
 
 
 @router.post("/{job_id}/cancel", response_model=JobResponse)
@@ -42,8 +66,9 @@ async def cancel_job(
     context: TenantContext = Depends(require_permission(Permission.JOB_MANAGE)),
     db: AsyncSession = Depends(get_db),
 ) -> Job:
-    await reject_generic_external_access(db, context.tenant.id, job_id)
-    job = await get_tenant_job(db, context.tenant.id, job_id)
+    job = await lookup_job(db, context.tenant.id, job_id)
+    if external_wbs.is_external(job):
+        raise HTTPException(409, detail="This WBS job is managed by the generation service.")
     await db.refresh(job, with_for_update=True)
     if job.job_type == JobType.DOCUMENT_INGESTION:
         raise HTTPException(
@@ -71,8 +96,9 @@ async def retry_job(
     context: TenantContext = Depends(require_permission(Permission.JOB_MANAGE)),
     db: AsyncSession = Depends(get_db),
 ) -> Job:
-    await reject_generic_external_access(db, context.tenant.id, job_id)
-    job = await get_tenant_job(db, context.tenant.id, job_id)
+    job = await lookup_job(db, context.tenant.id, job_id)
+    if external_wbs.is_external(job):
+        raise HTTPException(409, detail="Start a new WBS generation from the saved workflow.")
     if job.status not in {ProcessingStatus.FAILED, ProcessingStatus.CANCELLED}:
         raise HTTPException(status_code=409, detail="Only failed or cancelled jobs can be retried.")
     if job.job_type not in {JobType.DOCUMENT_SUMMARY, JobType.WBS_GENERATION}:
@@ -139,21 +165,23 @@ async def job_events(
     tenant_id: UUID,
     job_id: UUID,
     context: TenantContext = Depends(require_permission(Permission.JOB_READ)),
+    settings: Settings = Depends(get_settings),
 ) -> StreamingResponse:
     async with SessionLocal() as db:
-        await reject_generic_external_access(db, context.tenant.id, job_id)
+        await lookup_job(db, context.tenant.id, job_id)
 
     async def event_stream() -> AsyncIterator[str]:
         last_signature = ""
         for _ in range(60):
             async with SessionLocal() as db:
-                job = await get_tenant_job(db, context.tenant.id, job_id)
-                payload = JobResponse.model_validate(job).model_dump(mode="json")
+                job = await lookup_job(db, context.tenant.id, job_id)
+                view = await external_wbs.read_status(db, job, settings)
+                payload = view.model_dump(mode="json")
                 signature = json.dumps(payload, sort_keys=True)
                 if signature != last_signature:
                     yield f"event: job\ndata: {json.dumps(payload)}\n\n"
                     last_signature = signature
-                if job.status in {
+                if view.status in {
                     ProcessingStatus.COMPLETED,
                     ProcessingStatus.FAILED,
                     ProcessingStatus.CANCELLED,
