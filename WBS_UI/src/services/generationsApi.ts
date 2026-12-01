@@ -6,7 +6,8 @@ export function startGeneration(
   tenantId: string,
   projectId: string,
   input: { documentId: string; summaryId: string; templateId: string | null;
-    workflowId?: string; regenerate?: boolean; expectedRevision?: number; summaryRevision?: number },
+    workflowId?: string; regenerate?: boolean; retryJobId?: string;
+    expectedRevision?: number; summaryRevision?: number },
   signal?: AbortSignal,
 ): Promise<JobResponse> {
   return apiRequest(`/tenants/${tenantId}/projects/${projectId}/generations`, {
@@ -17,6 +18,7 @@ export function startGeneration(
       ...(input.workflowId ? { workflow_id: input.workflowId } : {}),
       ...(input.regenerate ? { regenerate: true } : {}),
       ...(input.regenerate ? { request_key: createWorkflowRequestKey() } : {}),
+      ...(input.retryJobId ? { retry_job_id: input.retryJobId } : {}),
       ...(input.expectedRevision ? { expected_revision: input.expectedRevision } : {}),
       ...(input.summaryRevision ? { expected_summary_revision: input.summaryRevision } : {}),
       ...(input.templateId ? { template_id: input.templateId } : {}),

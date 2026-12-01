@@ -14,7 +14,7 @@ import {
 import { importGenerationResult } from '../services/generationsApi';
 import { pollResource } from '../services/polling';
 import { presentGenerationJob } from '../services/workflowPresentation';
-import type { JobStatusResponse, StepStatus } from '../services/workflowTypes';
+import type { JobResponse, JobStatusResponse, StepStatus } from '../services/workflowTypes';
 import './AnalyzingProjectScreen.css';
 
 interface AnalyzingProjectScreenProps {
@@ -24,6 +24,7 @@ interface AnalyzingProjectScreenProps {
   canFinalize?: boolean;
   onAnalysisComplete?: (wbsVersionId: string) => void;
   onError?: (errorDetails: string) => void;
+  onRetryGeneration?: (job: JobResponse | null, signal: AbortSignal) => Promise<void>;
   onCancel?: () => void;
   onLeave?: () => void;
 }
@@ -35,19 +36,25 @@ export default function AnalyzingProjectScreen({
   canFinalize = true,
   onAnalysisComplete,
   onError,
+  onRetryGeneration,
   onCancel,
   onLeave,
 }: AnalyzingProjectScreenProps) {
   const [jobData, setJobData] = useState<JobStatusResponse | null>(null);
   const [isFatalError, setIsFatalError] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [retryTrigger, setRetryTrigger] = useState<number>(0);
+  const [statusCheck, setStatusCheck] = useState(0);
   const [externalJob, setExternalJob] = useState(false);
+  const [retryAvailable, setRetryAvailable] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const observedJob = useRef<JobResponse | null>(null);
+  const retryController = useRef<AbortController | null>(null);
 
   const isMissingJobId = !jobId || jobId.trim() === '';
 
   const onAnalysisCompleteRef = useRef(onAnalysisComplete);
   const onErrorRef = useRef(onError);
+  useEffect(() => () => retryController.current?.abort(), []);
 
   useEffect(() => {
     onAnalysisCompleteRef.current = onAnalysisComplete;
@@ -71,6 +78,7 @@ export default function AnalyzingProjectScreen({
           request: async (signal) => {
             const nextJob = await getJob(tenantId, jobId, signal);
             if (signal.aborted) throw signal.reason;
+            observedJob.current = nextJob;
             setExternalJob(nextJob.execution_backend === 'external_wbs');
             setJobData(presentGenerationJob(nextJob, projectName));
             return nextJob.result_ready && canFinalize
@@ -88,12 +96,14 @@ export default function AnalyzingProjectScreen({
           return;
         }
         const reason = job.error_message || 'WBS generation was cancelled or failed.';
+        setRetryAvailable(job.execution_backend !== 'external_wbs' || job.restart_allowed === true);
         setIsFatalError(true);
         setErrorMessage(reason);
         onErrorRef.current?.(reason);
       } catch (err: unknown) {
         if (controller.signal.aborted) return;
         const reason = err instanceof Error ? err.message : 'Lost connectivity to the analysis engine.';
+        setRetryAvailable(true);
         setIsFatalError(true);
         setErrorMessage(reason);
         onErrorRef.current?.(reason);
@@ -101,12 +111,30 @@ export default function AnalyzingProjectScreen({
     };
     void run();
     return () => controller.abort();
-  }, [canFinalize, isMissingJobId, jobId, projectName, retryTrigger, tenantId]);
+  }, [canFinalize, isMissingJobId, jobId, projectName, statusCheck, tenantId]);
 
-  const handleManualRetry = () => {
+  const handleCheckStatus = () => {
     setIsFatalError(false);
     setErrorMessage(null);
-    setRetryTrigger((prev) => prev + 1);
+    setStatusCheck((prev) => prev + 1);
+  };
+
+  const handleRetryGeneration = async () => {
+    if (!onRetryGeneration || retryController.current) return;
+    const controller = new AbortController();
+    retryController.current = controller;
+    setRetrying(true);
+    try {
+      await onRetryGeneration(observedJob.current, controller.signal);
+      if (!controller.signal.aborted) handleCheckStatus();
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setErrorMessage(error instanceof Error ? error.message : 'Generation could not be retried.');
+      }
+    } finally {
+      retryController.current = null;
+      if (!controller.signal.aborted) setRetrying(false);
+    }
   };
 
   const handleCancel = async () => {
@@ -188,7 +216,7 @@ export default function AnalyzingProjectScreen({
 
         <h2 className="wbs-card-title">Analysis Pipeline Interrupted</h2>
 
-        <p className="wbs-fatal-description">
+        <p className="wbs-fatal-description" role="alert">
           {errorMessage || 'The automated WBS generation process encountered an unrecoverable exception.'}
         </p>
 
@@ -197,6 +225,7 @@ export default function AnalyzingProjectScreen({
             <button
               type="button"
               onClick={handleCancel}
+              disabled={retrying}
               className="wbs-btn-secondary"
             >
               {externalJob ? 'Return to Workspace' : 'Cancel & Return'}
@@ -205,11 +234,18 @@ export default function AnalyzingProjectScreen({
 
           <button
             type="button"
-            onClick={handleManualRetry}
-            className="wbs-btn-primary"
+            onClick={handleCheckStatus}
+            className="wbs-btn-secondary"
+            disabled={retrying}
           >
-            <RefreshCw size={14} /> Retry Connection
+            <RefreshCw size={14} /> Check status
           </button>
+          {retryAvailable && onRetryGeneration && (
+            <button type="button" className="wbs-btn-primary" disabled={retrying}
+              onClick={() => void handleRetryGeneration()}>
+              {retrying ? 'Retrying generation…' : 'Retry generation'}
+            </button>
+          )}
         </div>
       </div>
     );

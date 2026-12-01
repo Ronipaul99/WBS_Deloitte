@@ -29,6 +29,7 @@ import { acceptTenantInvitation } from './services/memberAdministration';
 import { enterpriseSignInUrl } from './services/apiClient';
 import { ApiError } from './services/apiClient';
 import { startGeneration } from './services/generationsApi';
+import { retryJob } from './services/jobsApi';
 import { startValidation } from './services/validationsApi';
 import { restoreWorkflow, resumeWorkflow } from './services/workflowApi';
 import { canOpenSavedSummary } from './services/summariesApi';
@@ -791,10 +792,35 @@ function WorkspaceApp({
         if (!workflow.generationJobId) return renderMissingJobIdError();
         return (
           <AnalyzingProjectScreen
+            key={workflow.generationJobId}
             tenantId={activeTenant.id}
             jobId={workflow.generationJobId}
             projectName={workflow.project.name}
             canFinalize={can(PERMISSIONS.WBS_GENERATE)}
+            onRetryGeneration={can(PERMISSIONS.WBS_GENERATE) || can(PERMISSIONS.JOB_MANAGE)
+              ? async (previous, signal) => {
+                const { generationJobId: jobId, workflowId, summaryId } = workflow;
+                if (!jobId) return;
+                const isExternal = previous?.execution_backend === 'external_wbs'
+                  || (!previous && Boolean(workflowId));
+                let job;
+                if (isExternal) {
+                  if (!workflowId || !summaryId || !can(PERMISSIONS.WBS_GENERATE)) {
+                    throw new Error('An approved summary and generation permission are required to retry.');
+                  }
+                  job = await startGeneration(activeTenant.id, workflow.project.id, {
+                    documentId: workflow.document.id, summaryId,
+                    templateId: workflow.template?.id ?? null, workflowId, retryJobId: jobId,
+                  }, signal);
+                } else {
+                  job = await retryJob(activeTenant.id, jobId, signal);
+                }
+                if (signal.aborted || job.id === jobId) return;
+                setWorkflow((current) => current?.generationJobId === jobId ? {
+                  ...current, generationJobId: job.id, workflowId: job.workflow_id ?? current.workflowId,
+                } : current);
+              }
+              : undefined}
             onAnalysisComplete={handleAnalysisComplete}
             onCancel={handleBackToUpload}
             onLeave={handleBackToProject}

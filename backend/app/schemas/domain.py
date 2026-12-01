@@ -172,6 +172,7 @@ class GenerationCreate(BaseModel):
     summary_id: UUID
     workflow_id: UUID | None = None
     regenerate: bool = False
+    retry_job_id: UUID | None = None
     request_key: UUID | None = None
     expected_revision: int | None = Field(default=None, ge=1)
     expected_summary_revision: int | None = Field(default=None, ge=1)

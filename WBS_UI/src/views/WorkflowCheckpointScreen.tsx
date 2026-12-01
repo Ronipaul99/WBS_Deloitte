@@ -72,6 +72,7 @@ export default function WorkflowCheckpointScreen({ tenantId, state, onResumed, o
   const [submission, setSubmission] = useState<ExternalSummarySubmission | null>(null);
   const [summaryTiming, setSummaryTiming] = useState<SummaryTiming>();
   const [submissionNeedsCheck, setSubmissionNeedsCheck] = useState(false);
+  const generationStopped = state.failed_stage === 'generation';
   const { can } = useAuth();
   const actionPending = useRef(false);
   const actionController = useRef<AbortController | null>(null);
@@ -132,7 +133,8 @@ export default function WorkflowCheckpointScreen({ tenantId, state, onResumed, o
         const job = await startGeneration(tenantId, state.project_id, {
           documentId: state.document_id, summaryId: state.summary_id, templateId: state.template?.id ?? null,
           workflowId: state.workflow_id, expectedRevision: state.checkpoint_revision,
-          summaryRevision: state.summary_revision ?? undefined, regenerate: action === 'retry',
+          summaryRevision: state.summary_revision ?? undefined,
+          retryJobId: action === 'retry' ? state.job?.id : undefined,
         }, controller.signal);
         nextWorkflowId = job.workflow_id ?? state.workflow_id;
       } else if (action === 'retry' && state.failed_stage === 'validation' && state.wbs_version_id) {
@@ -184,8 +186,7 @@ export default function WorkflowCheckpointScreen({ tenantId, state, onResumed, o
     onBack={onBack} onResumed={onResumed} />;
   const labels: Record<string, string> = {
     start_ingestion: 'Start document processing', start_summary: 'Generate summary',
-    start_generation: 'Generate WBS', retry: 'Retry failed step',
-    check_generation: 'Check generation status',
+    start_generation: 'Generate WBS', retry: generationStopped ? 'Retry generation' : 'Retry failed step',
   };
   const complete = state.stage === 'INGESTED' && !state.source_requires_processing;
   const showStartSummary = !submissionNeedsCheck && canStartSummary(state);
@@ -213,7 +214,9 @@ export default function WorkflowCheckpointScreen({ tenantId, state, onResumed, o
       disabled={busy} onClick={onViewWbs}>View saved WBS<ArrowRight size={15} aria-hidden="true" /></button>}
   </>;
   const notices = <>
-    {state.failed_stage && <div className="workflow-notice"><CircleAlert size={17} aria-hidden="true" /><p>The {state.failed_stage} step stopped. Earlier saved work is preserved.</p></div>}
+    {state.failed_stage && <div className="workflow-notice"><CircleAlert size={17} aria-hidden="true" />
+      <p>{generationStopped && state.job?.error_message
+        ? state.job.error_message : `The ${state.failed_stage} step stopped. Earlier saved work is preserved.`}</p></div>}
     {state.source_requires_processing && <div className="workflow-notice"><RefreshCw size={17} aria-hidden="true" /><p>Document processing needs to be refreshed for the current processing version. Saved edits and results are preserved.</p></div>}
     {state.validation_stale && <div className="workflow-notice"><CircleAlert size={17} aria-hidden="true" /><p>The saved validation applies to an earlier WBS revision.</p></div>}
     {error && <p className="workflow-alert" role="alert">{error}</p>}
@@ -251,10 +254,16 @@ export default function WorkflowCheckpointScreen({ tenantId, state, onResumed, o
           {notices}
         </div>
         <footer className="workflow-panel-footer">
-          <button type="button" className="workflow-button workflow-button-quiet" disabled={busy} onClick={() => void act('refresh')}>
+          {!generationStopped && <button type="button" className="workflow-button workflow-button-quiet" disabled={busy} onClick={() => void act('refresh')}>
             <RefreshCw size={14} className={busy ? 'workflow-spin' : ''} aria-hidden="true" />Check saved status
-          </button>
-          <div className="workflow-actions">{actionButtons}</div>
+          </button>}
+          <div className="workflow-actions">
+            {generationStopped && <button type="button" className="workflow-button workflow-button-secondary"
+              disabled={busy} onClick={() => void act('refresh')}>
+              <RefreshCw size={14} className={busyAction === 'refresh' ? 'workflow-spin' : ''} aria-hidden="true" />Check status
+            </button>}
+            {actionButtons}
+          </div>
         </footer>
       </div>
       <p className="workflow-reassurance"><History size={15} aria-hidden="true" />Continuing uses this document’s saved workflow.</p>

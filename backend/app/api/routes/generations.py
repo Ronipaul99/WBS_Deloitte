@@ -48,6 +48,12 @@ async def create_generation(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> Job | JobResponse:
+    if payload.retry_job_id and (not payload.workflow_id or payload.regenerate):
+        raise HTTPException(
+            422, detail="Retry requires an existing workflow and generation attempt."
+        )
+    if payload.retry_job_id and not settings.external_wbs_enabled:
+        raise HTTPException(409, detail="External WBS generation is currently unavailable.")
     await get_tenant_project(db, context.tenant.id, project_id)
     document = await get_tenant_document(db, context.tenant.id, payload.document_id)
     if payload.template_id is not None:
@@ -103,7 +109,9 @@ async def create_generation(
             key_digest = hashlib.sha256(
                 ("generation:" + str(payload.request_key)).encode()
             ).hexdigest()
-            request_digest = digest_json(payload.model_dump(mode="json", exclude={"request_key"}))
+            request_digest = digest_json(payload.model_dump(
+                mode="json", exclude={"request_key", "retry_job_id"}
+            ))
             await db.execute(insert_for(db, WorkflowRequestKey).values(
                 tenant_id=context.tenant.id, user_id=context.user.id, key_digest=key_digest,
                 request_digest=request_digest,
@@ -121,12 +129,51 @@ async def create_generation(
                     previous = await db.get(Job, previous_workflow.generation_job_id)
                     if previous:
                         return await external_wbs.read_status(db, previous, settings)
-        if (payload.expected_revision is not None
-                and payload.expected_revision != workflow.checkpoint_revision):
+        if (
+            payload.expected_revision is not None
+            and payload.expected_revision != workflow.checkpoint_revision
+            and not (payload.retry_job_id and workflow.generation_job_id != payload.retry_job_id)
+        ):
             raise conflict("WORKFLOW_CHANGED", "The saved workflow changed. Refresh first.")
         inputs = await generation_inputs(db, document, summary, payload.template_id)
         fingerprint = digest_json(inputs)
-        if workflow.generation_job_id:
+        if payload.retry_job_id:
+            previous = (
+                await db.get(Job, workflow.generation_job_id)
+                if workflow.generation_job_id else None
+            )
+            if (
+                previous is None
+                or not external_wbs.is_external(previous)
+                or previous.workflow_id != workflow.id
+                or previous.tenant_id != document.tenant_id
+                or previous.project_id != document.project_id
+                or previous.request_payload.get("document_id") != str(document.id)
+                or workflow.generation_input_fingerprint != fingerprint
+            ):
+                raise conflict(
+                    "WORKFLOW_CHANGED", "The saved generation inputs changed. Check status."
+                )
+            previous_view = await external_wbs.read_status(db, previous, settings)
+            if previous.id != payload.retry_job_id or workflow.wbs_version_id:
+                return previous_view
+            can_retry = previous_view.restart_allowed
+            if previous_view.result_ready:
+                try:
+                    previous_view = await external_wbs.import_result(db, previous, settings)
+                except external_wbs.ResultUnavailable:
+                    can_retry = True
+                else:
+                    await db.commit()
+                    return previous_view
+            if not can_retry:
+                if previous_view.status in external_wbs.ACTIVE:
+                    return previous_view
+                raise conflict(
+                    "WBS_RETRY_UNAVAILABLE",
+                    "The WBS service may still have this request. Check status.",
+                )
+        elif workflow.generation_job_id:
             previous = await db.get(Job, workflow.generation_job_id)
             if previous is None:
                 raise conflict("WORKFLOW_STATE_INCONSISTENT", "Generation history is unavailable.")
@@ -185,6 +232,8 @@ async def create_generation(
                 "document_id": str(document.id),
                 "summary_revision": summary.revision,
             }
+            if payload.retry_job_id:
+                job.request_payload = {**job.request_payload, "retry_of": str(payload.retry_job_id)}
         else:
             outbox_id = await enqueue_dispatch(db, workflow, kind="generation", job_id=job.id)
         if regeneration_request:

@@ -24,6 +24,7 @@ BACKEND = "external_wbs"
 SUBMISSION_UNKNOWN = "WBS_SUBMISSION_UNKNOWN"
 SUBMISSION_UNSENT = "WBS_SUBMISSION_UNSENT"
 ACTIVE = {ProcessingStatus.QUEUED, ProcessingStatus.IN_PROGRESS}
+STOPPED = {ProcessingStatus.FAILED, ProcessingStatus.CANCELLED}
 STATUSES = {status.value: status.value for status in ProcessingStatus}
 STATUSES["RUNNING"] = ProcessingStatus.IN_PROGRESS
 STATUS_CODE = re.compile(r"[A-Z][A-Z0-9_:-]{0,79}")
@@ -47,20 +48,26 @@ def local_status(job: Job) -> JobResponse:
     return view
 
 
-def failure(view: JobResponse, code: str, message: str) -> JobResponse:
+class ResultUnavailable(HTTPException):
+    """The provider stopped, but its result cannot be imported."""
+
+
+def failure(
+    view: JobResponse, code: str, message: str, *, restart_allowed: bool = False
+) -> JobResponse:
     return view.model_copy(
         update={
             "status": "FAILED",
             "error_code": code,
             "error_message": message,
             "result_ready": False,
+            "restart_allowed": restart_allowed,
         }
     )
 
 
-def provider_scope(job: Job):
+def provider_document_scope(job: Job):
     return (
-        Job.id == UUID(job.result_payload["external_job_id"]),
         Job.id != job.id,
         Job.tenant_id == job.tenant_id,
         Job.project_id == job.project_id,
@@ -68,6 +75,24 @@ def provider_scope(job: Job):
         Job.request_payload["document_id"].as_string() == job.request_payload["document_id"],
         func.coalesce(Job.request_payload["execution_backend"].as_string(), "") != BACKEND,
     )
+
+
+def provider_scope(job: Job):
+    return (
+        Job.id == UUID(job.result_payload["external_job_id"]),
+        *provider_document_scope(job),
+    )
+
+
+async def has_possible_provider_work(db: AsyncSession, job: Job) -> bool:
+    # A transport error can leave an accepted provider job without a local acknowledgement.
+    return await db.scalar(
+        select(Job.id).where(
+            *provider_document_scope(job),
+            Job.created_at >= job.created_at,
+            func.upper(Job.status).not_in(STOPPED),
+        ).limit(1)
+    ) is not None
 
 
 async def provider_row_is_bound(db: AsyncSession, tenant_id: UUID, job_id: UUID) -> bool:
@@ -114,13 +139,23 @@ async def submit(db: AsyncSession, job: Job, settings: Settings, key: str) -> Jo
 
 async def read_status(db: AsyncSession, job: Job, settings: Settings) -> JobResponse:
     view = local_status(job)
-    if not is_external(job) or job.status not in ACTIVE:
+    if not is_external(job) or (job.status not in ACTIVE and job.error_code != SUBMISSION_UNKNOWN):
         return view
     await ensure_tenant_transaction(db, job.tenant_id)
     if "external_job_id" not in job.result_payload:
-        if datetime.now(UTC) - utc(job.created_at) > timedelta(seconds=60):
-            return failure(view, SUBMISSION_UNKNOWN, "The WBS service did not confirm submission.")
-        return view
+        if datetime.now(UTC) - utc(job.created_at) > timedelta(
+            seconds=settings.external_summary_job_visibility_grace_seconds
+        ):
+            return failure(
+                view, SUBMISSION_UNKNOWN, "The WBS service did not confirm submission.",
+                restart_allowed=not await has_possible_provider_work(db, job),
+            )
+        return view.model_copy(update={
+            "status": ProcessingStatus.IN_PROGRESS,
+            "current_step": "Waiting for WBS service confirmation",
+            "error_code": None,
+            "error_message": None,
+        })
 
     provider = (
         await db.execute(
@@ -139,12 +174,27 @@ async def read_status(db: AsyncSession, job: Job, settings: Settings) -> JobResp
         if datetime.now(UTC) - utc(job.updated_at) > timedelta(
             seconds=settings.external_summary_job_visibility_grace_seconds,
         ):
-            return failure(view, "WBS_JOB_UNAVAILABLE", "Waiting for the WBS job record timed out.")
+            return failure(
+                view, "WBS_JOB_UNAVAILABLE", "Waiting for the WBS job record timed out.",
+                restart_allowed=not await has_possible_provider_work(db, job),
+            )
         return view
 
     normalized = STATUSES.get(provider.status.upper())
+    result_grace_elapsed = datetime.now(UTC) - utc(provider.updated_at) > timedelta(
+        seconds=settings.external_summary_import_grace_seconds
+    )
     if normalized is None or not 0 <= provider.progress <= 100 or provider.attempt_count < 0:
-        return failure(view, "WBS_STATUS_INVALID", "The WBS service returned an invalid job state.")
+        return failure(
+            view, "WBS_STATUS_INVALID", "The WBS service returned an invalid job state.",
+            restart_allowed=normalized not in ACTIVE
+            and (normalized != ProcessingStatus.COMPLETED or result_grace_elapsed),
+        )
+    if normalized == "COMPLETED" and provider.progress != 100 and result_grace_elapsed:
+        return failure(
+            view, "WBS_STATUS_INVALID", "The completed WBS job reported inconsistent progress.",
+            restart_allowed=True,
+        )
     keys = (settings.external_wbs_api_key, settings.external_summary_api_key)
     secrets = tuple(key.get_secret_value() for key in keys if key and key.get_secret_value())
     step = provider.current_step or ""
@@ -222,7 +272,9 @@ async def import_result(db: AsyncSession, job: Job, settings: Settings) -> JobRe
         if datetime.now(UTC) - utc(view.updated_at) > timedelta(
             seconds=settings.external_summary_import_grace_seconds,
         ):
-            raise HTTPException(503, detail="The completed WBS job has not published its result.")
+            raise ResultUnavailable(
+                503, detail="The completed WBS job has not published its result."
+            )
         return view
     try:
         tree, coverage = WbsResult.model_validate(result.payload).draft(
@@ -231,7 +283,7 @@ async def import_result(db: AsyncSession, job: Job, settings: Settings) -> JobRe
             run_id=run.id,
         )
     except (ValidationError, ValueError):
-        raise HTTPException(
+        raise ResultUnavailable(
             422, detail="The completed WBS result is invalid for this workflow."
         ) from None
 

@@ -286,17 +286,21 @@ export default function ExternalSummaryProgress({ tenantId, state, initial, timi
         </dl>
       </div>
       <footer className="workflow-panel-footer">
-        {showRetry && <button type="button" className="workflow-button workflow-button-primary"
-          disabled={retrying || staleRead} onClick={() => void retry()}>
-          <RefreshCw size={14} aria-hidden="true" />{retrying ? 'Retrying summary generation…' : 'Retry summary generation'}
-        </button>}
-        <button type="button" className="workflow-button workflow-button-secondary" disabled={retrying || checking || observation === 'watching'}
-          onClick={() => {
-            setRetryError('');
-            if (observation === 'reconnecting') refreshEvents.dispatchEvent(new Event('refresh'));
-            else { setChecking(true); setCheck((value) => value + 1); }
-          }}>
-          <RefreshCw size={14} aria-hidden="true" />{checking || observation === 'watching' ? 'Checking status…' : 'Check status'}</button></footer>
+        <div className="workflow-actions">
+          <button type="button" className="workflow-button workflow-button-secondary" disabled={retrying || checking || observation === 'watching'}
+            onClick={() => {
+              setRetryError('');
+              if (observation === 'reconnecting') refreshEvents.dispatchEvent(new Event('refresh'));
+              else { setChecking(true); setCheck((value) => value + 1); }
+            }}>
+            <RefreshCw size={14} aria-hidden="true" />{checking || observation === 'watching' ? 'Checking status…' : 'Check status'}
+          </button>
+          {showRetry && <button type="button" className="workflow-button workflow-button-primary"
+            disabled={retrying || staleRead} onClick={() => void retry()}>
+            <RefreshCw size={14} aria-hidden="true" />{retrying ? 'Retrying summary generation…' : 'Retry summary generation'}
+          </button>}
+        </div>
+      </footer>
     </div>
   </section>;
 }

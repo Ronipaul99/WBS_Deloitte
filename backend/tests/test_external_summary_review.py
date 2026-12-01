@@ -2,7 +2,7 @@
 
 import copy
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import httpx
@@ -156,9 +156,10 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
         provider.result_payload = result
         await db.commit()
 
-    response = client.post(path + "/wbs-result")
-    assert response.status_code == 200, response.text
+    response = client.post(generations, json={**request, "retry_job_id": job["id"]})
+    assert response.status_code == 202, response.text
     completed = response.json()
+    assert completed["id"] == job["id"] and len(calls) == 1
     assert completed["status"] == "COMPLETED"
     version_id = completed["result_payload"]["wbs_version_id"]
     assert client.post(path + "/wbs-result").json() == completed
@@ -168,6 +169,85 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
     assert get_state(client, workspace, created["workflow_id"])["wbs_version_id"] == version_id
     async with SessionLocal() as db:
         assert (await db.get(Job, provider_id)).result_payload == result
+
+
+@pytest.mark.parametrize("failure", ["unconfirmed", "unavailable", "failed", "invalid_result"])
+async def test_wbs_retry_replaces_only_the_stopped_attempt(
+    client, workspace, draft, monkeypatch, failure
+):
+    created, _, _, _, summary_id, summary_path = draft
+    settings = get_settings()
+    monkeypatch.setattr(settings, "external_wbs_enabled", True)
+    monkeypatch.setattr(settings, "external_wbs_api_key", SecretStr("synthetic-wbs-key"))
+    document_id = UUID(created["document_id"])
+    workflow_id = created["workflow_id"]
+    initial = get_state(client, workspace, workflow_id)
+    provider_id = uuid4()
+    calls = []
+
+    async def submit(submitted_document, key):
+        calls.append(submitted_document)
+        if len(calls) == 1 and failure == "unconfirmed":
+            raise external_wbs_transport.ProviderError()
+        return external_wbs_transport.Acknowledgement(
+            job_id=provider_id if len(calls) == 1 else uuid4(),
+            document_id=submitted_document,
+            job_type="WBS_GENERATION",
+        )
+
+    monkeypatch.setattr(external_wbs_transport, "submit", submit)
+    generations = f"/api/v1/tenants/{workspace}/projects/{initial['project_id']}/generations"
+    request = {
+        "summary_id": str(summary_id), "document_id": str(document_id), "workflow_id": workflow_id,
+    }
+    assert client.post(summary_path + "/approve", json=approval(1)).status_code == 200
+    response = client.post(generations, json=request)
+    assert response.status_code == 202, response.text
+    first_id = response.json()["id"]
+    retry = {**request, "retry_job_id": first_id}
+    assert client.post(generations, json=retry).json()["id"] == first_id
+    async with SessionLocal() as db:
+        job = await db.get(Job, UUID(first_id))
+        past = datetime.now(UTC) - timedelta(minutes=15)
+        job.created_at = job.updated_at = past
+        if failure != "unavailable":
+            db.add(Job(
+                id=provider_id, tenant_id=job.tenant_id, project_id=job.project_id,
+                created_by=job.created_by, job_type="WBS_GENERATION",
+                status={"unconfirmed": "RUNNING", "failed": "FAILED",
+                        "invalid_result": "COMPLETED"}[failure],
+                progress=100 if failure == "invalid_result" else 0,
+                request_payload={"document_id": str(document_id)},
+                result_payload={"invalid": True} if failure == "invalid_result" else {},
+            ))
+        await db.commit()
+
+    if failure == "unconfirmed":
+        assert "retry" not in get_state(client, workspace, workflow_id)["allowed_actions"]
+        assert client.post(generations, json=retry).status_code == 409
+        async with SessionLocal() as db:
+            provider = await db.get(Job, provider_id)
+            provider.status = "FAILED"
+            await db.commit()
+
+    state = get_state(client, workspace, workflow_id)
+    if failure == "invalid_result":
+        assert state["job"]["result_ready"]
+    else:
+        assert state["failed_stage"] == "generation"
+        assert state["allowed_actions"] == ["check_generation", "retry"]
+    retry["expected_revision"] = state["checkpoint_revision"]
+    response = client.post(generations, json=retry)
+    assert response.status_code == 202, response.text
+    replacement = response.json()
+    assert replacement["id"] != first_id and replacement["workflow_id"] == workflow_id
+    assert client.post(generations, json=retry).json()["id"] == replacement["id"]
+    assert calls == [document_id, document_id]
+    resumed = get_state(client, workspace, workflow_id)
+    assert (resumed["summary_id"], resumed["generation_job_id"]) == (
+        str(summary_id), replacement["id"],
+    )
+    assert resumed["resume_screen"] == "analyzing"
 
 
 async def test_partial_edit_noop_approval_replay_and_scope(client, workspace, draft):

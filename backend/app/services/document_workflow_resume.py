@@ -435,18 +435,18 @@ async def resume_state(
         actions.append("start_summary")
     if Permission.WBS_GENERATE in permissions and stage == "SUMMARY_APPROVED":
         actions.append("start_generation")
-    if Permission.JOB_MANAGE in permissions and failed_stage:
-        if failed_stage == "generation" and generation_status.execution_backend:
-            if (
-                get_settings().external_wbs_enabled
-                and Permission.WBS_GENERATE in permissions
-                and generation_status.restart_allowed
-            ):
-                actions.append("retry")
-            else:
-                actions.append("check_generation")
-        else:
+    if failed_stage == "generation" and generation_status.execution_backend:
+        actions.append("check_generation")
+        if (
+            get_settings().external_wbs_enabled
+            and Permission.WBS_GENERATE in permissions
+            and generation_status.restart_allowed
+            and compatibility == "CURRENT"
+            and version is None
+        ):
             actions.append("retry")
+    elif Permission.JOB_MANAGE in permissions and failed_stage:
+        actions.append("retry")
     if version and Permission.WBS_READ in permissions:
         actions.append("view_wbs")
     if version and Permission.WBS_UPDATE in permissions:

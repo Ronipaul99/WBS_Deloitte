@@ -70,6 +70,7 @@ export interface JobResponse {
   updated_at: string;
   execution_backend?: 'external_wbs' | null;
   result_ready?: boolean;
+  restart_allowed?: boolean;
 }
 
 export type IngestionStage =
