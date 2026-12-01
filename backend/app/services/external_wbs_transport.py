@@ -56,7 +56,6 @@ async def submit(
                     "Content-Type": "application/json",
                     "Accept": "application/json",
                     "Accept-Encoding": "identity",
-                    "ngrok-skip-browser-warning": "true",
                     "X-API-Key": key,
                 },
             ) as response:

@@ -23,7 +23,7 @@ Inspect:
 Confirm the supplied external contract, without treating available credentials as permission to call it:
 
 ```text
-POST https://caring-doormat-pounce.ngrok-free.dev/api/v2.1/project-summary
+POST https://briefly-equal-saves-formed.trycloudflare.com/api/v2.1/project-summary
 Content-Type: application/json
 ngrok-skip-browser-warning: true
 X-API-Key: <server-held-secret>

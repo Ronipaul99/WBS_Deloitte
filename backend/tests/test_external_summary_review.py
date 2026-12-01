@@ -80,7 +80,7 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
 
     async def provider_api(request):
         assert request.method == "POST"
-        assert request.url.path == "/api/v3/wbs"
+        assert str(request.url) == "https://briefly-equal-saves-formed.trycloudflare.com/api/v3/wbs"
         assert request.headers["X-API-Key"] == "synthetic-wbs-service-key"
         assert request.headers["Content-Type"] == "application/json"
         calls.append(json.loads(request.content))

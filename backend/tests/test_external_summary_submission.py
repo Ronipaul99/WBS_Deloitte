@@ -19,7 +19,6 @@ from app.schemas.external_summary import SubmissionAcknowledgement
 from app.services import external_summary_submission as service
 from app.services.external_summary_transport import (
     ORIGIN,
-    PATH,
     SubmissionFailure,
     submission_configuration,
     submit_document,
@@ -96,11 +95,12 @@ async def test_fixed_transport_and_acknowledgement():
     assert ack.document_id == document
     assert len(requests) == 1
     request = requests[0]
-    assert str(request.url) == ORIGIN + PATH
+    assert str(request.url) == (
+        "https://briefly-equal-saves-formed.trycloudflare.com/api/v2.1/project-summary"
+    )
     assert request.method == "POST"
     assert json.loads(request.content) == {"document_id": str(document)}
     assert request.headers["x-api-key"] == SYNTHETIC_KEY
-    assert request.headers["ngrok-skip-browser-warning"] == "true"
     assert request.headers["accept-encoding"] == "identity"
     assert SYNTHETIC_KEY not in repr(submission_configuration(policy()))
     assert "external_summary_api_key" not in policy().model_dump()

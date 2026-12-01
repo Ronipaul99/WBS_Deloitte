@@ -14,7 +14,7 @@ User-confirmed integration facts:
 
 - The summary service and this backend use the **same PostgreSQL database and `jobs` table**.
 - The service writes its finished response to **`jobs.result_payload` only**. It does not populate `document_summaries`.
-- Submission is `POST https://caring-doormat-pounce.ngrok-free.dev/api/v2.1/project-summary` with JSON `{ "document_id": "<authorized-document-uuid>" }`.
+- Submission is `POST https://briefly-equal-saves-formed.trycloudflare.com/api/v2.1/project-summary` with JSON `{ "document_id": "<authorized-document-uuid>" }`.
 - Required server-side headers are `Content-Type: application/json`, `ngrok-skip-browser-warning: true` and `X-API-Key: <secret>`.
 - The external job-type identifier is exactly **`DOCUMENT_SUMMERIZATION`**, including that spelling.
 - The initial response contains `job_id`, `document_id`, `job_type`, `status`, `progress`, `current_step`, attempt/error/timestamp metadata and a relative `result_url`.
@@ -140,7 +140,7 @@ Proposed settings, default disabled or unset:
 | Setting | Purpose |
 | --- | --- |
 | `EXTERNAL_SUMMARY_ENABLED=false` | Explicit selection of this integration; not the unfinished agentic feature gate. |
-| `EXTERNAL_SUMMARY_BASE_URL=<approved-https-origin>` | Operator-controlled origin; exact supplied ngrok host for initial qualification. |
+| `EXTERNAL_SUMMARY_BASE_URL=<approved-https-origin>` | Operator-controlled origin. Must match the HTTPS origin pinned by the transport. |
 | `EXTERNAL_SUMMARY_API_KEY=<secret>` | Backend/worker secret only; reject missing value when enabled. |
 | `EXTERNAL_SUMMARY_CONNECT_TIMEOUT_SECONDS` | Bounded connection establishment. |
 | `EXTERNAL_SUMMARY_SUBMIT_TIMEOUT_SECONDS` | Bounded acknowledgement wait, not full generation duration. |

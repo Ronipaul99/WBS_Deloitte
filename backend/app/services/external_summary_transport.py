@@ -11,7 +11,7 @@ from app.core.config import Settings
 from app.schemas.external_summary import SubmissionAcknowledgement, SubmissionBody
 from app.services.document_workflow_resume import digest_json
 
-ORIGIN = "https://caring-doormat-pounce.ngrok-free.dev"
+ORIGIN = "https://briefly-equal-saves-formed.trycloudflare.com"
 PATH = "/api/v2.1/project-summary"
 
 
@@ -83,7 +83,6 @@ async def submit_document(
                         "Content-Type": "application/json",
                         "Accept": "application/json",
                         "Accept-Encoding": "identity",
-                        "ngrok-skip-browser-warning": "true",
                         "X-API-Key": config.key,
                     },
                     json=SubmissionBody(document_id=document_id).model_dump(mode="json"),

@@ -46,7 +46,7 @@ os.environ.update(
     EMBEDDING_MODEL_REVISION="a" * 40,
     EXTERNAL_SUMMARY_ENABLED="true",
     EXTERNAL_SUMMARY_API_KEY=os.environ["SUMMARY_TEST_UPSTREAM_KEY"],
-    EXTERNAL_SUMMARY_BASE_URL="https://caring-doormat-pounce.ngrok-free.dev",
+    EXTERNAL_SUMMARY_BASE_URL="https://briefly-equal-saves-formed.trycloudflare.com",
     PUBLIC_UI_URL=f"http://127.0.0.1:{UI_PORT}",
     CORS_ORIGINS=f"http://127.0.0.1:{UI_PORT}",
 )
