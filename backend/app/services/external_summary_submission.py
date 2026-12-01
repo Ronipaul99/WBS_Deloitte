@@ -1,7 +1,8 @@
-"""Submission intents and delivery only. Never reads the external jobs table."""
+"""Submission intents, delivery and recovery of a previously acknowledged job."""
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import timedelta
 from time import monotonic
 from uuid import UUID, uuid4
@@ -15,7 +16,7 @@ from app.api.routes.helpers import require_ready_active_run
 from app.core.config import Settings, get_settings
 from app.core.permissions import Permission, permissions_for_role
 from app.db.session import SessionLocal, ensure_tenant_transaction
-from app.models.domain import DocumentSummary, Tenant, TenantMembership, User
+from app.models.domain import DocumentSummary, Job, Tenant, TenantMembership, User
 from app.models.external_summary import SummaryApiRequest, SummarySubmissionKey
 from app.schemas.external_summary import ExternalSubmissionResponse
 from app.services.document_content import database_now, utc
@@ -44,9 +45,16 @@ _CURRENT_REVISION = object()
 
 
 async def authorized_inputs(
-    db, tenant_id, user_id, document_id, workflow_id, *, fingerprint_revision=_CURRENT_REVISION
+    db,
+    tenant_id,
+    user_id,
+    document_id,
+    workflow_id,
+    *,
+    fingerprint_revision=_CURRENT_REVISION,
+    locked_document=None,
 ):
-    document = await scoped_document(db, tenant_id, document_id, lock=True)
+    document = locked_document or await scoped_document(db, tenant_id, document_id, lock=True)
     user = await db.get(User, user_id, populate_existing=True)
     tenant = await db.get(Tenant, tenant_id, populate_existing=True)
     role = await db.scalar(
@@ -189,6 +197,7 @@ async def create_submission(
             key_digest=key_digest,
             input_digest=fingerprint,
             config_digest=config.fingerprint,
+            provider_idempotency=settings.external_summary_provider_idempotency_enabled,
             available_at=await database_now(db),
         )
         db.add(previous)
@@ -258,6 +267,24 @@ async def dispatch_submission(tenant_id: UUID, request_id: UUID):
     )
 
 
+async def recover_acknowledged_job(db, record: SummaryApiRequest) -> UUID | None:
+    try:
+        job_id = UUID(record.acknowledgement["job_id"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    exists = await db.scalar(
+        select(Job.id).where(
+            Job.id == job_id,
+            Job.tenant_id == record.tenant_id,
+        )
+    )
+    if exists is not None:
+        # Tracking still verifies the job type and full scope before binding.
+        record.state, record.external_job_id = "ACKNOWLEDGED", job_id
+        record.error_code = None
+    return job_id
+
+
 async def process_submission(
     tenant_id: UUID,
     request_id: UUID,
@@ -297,6 +324,21 @@ async def process_submission(
                 or record.contract_version != "submission-v1"
             ):
                 raise SubmissionFailure("EXTERNAL_SUMMARY_STALE_INPUT", ambiguous=False)
+            previous_job = None
+            if record.acknowledgement:
+                # A job can become visible between the retry click and worker pickup.
+                previous_job = await recover_acknowledged_job(db, record)
+                if record.state == "ACKNOWLEDGED":
+                    await db.commit()
+                    return
+                if not (
+                    previous_job
+                    and record.provider_idempotency
+                    and policy.external_summary_provider_idempotency_enabled
+                ):
+                    raise SubmissionFailure("EXTERNAL_SUMMARY_REPLAY_DISABLED", ambiguous=False)
+            if record.provider_idempotency:
+                config = replace(config, idempotency_key=record.id)
         except (HTTPException, SubmissionFailure):
             # Never overwrite a terminal/owned attempt on a late duplicate delivery.
             await db.refresh(record, with_for_update=True)
@@ -312,7 +354,7 @@ async def process_submission(
         record.state, record.owner_token = "SUBMITTING", token
         record.attempt_count += 1
         record.lease_expires_at = now + timedelta(seconds=config.total_timeout + 30)
-        first_attempt = record.attempt_count == 1
+        first_attempt = record.attempt_count == 1 and record.manual_retry_count == 0
         queue_seconds = (now - utc(record.created_at)).total_seconds() if first_attempt else None
         await db.commit()
     record_summary_phase(
@@ -322,7 +364,9 @@ async def process_submission(
     started = monotonic()
     try:
         ack = await submit(document_id, config)
-        if ack.document_id != document_id:
+        if ack.document_id != document_id or (
+            previous_job is not None and ack.job_id != previous_job
+        ):
             raise SubmissionFailure("EXTERNAL_SUMMARY_INVALID_ACK")
         state, error = "ACKNOWLEDGED", None
     except asyncio.CancelledError:

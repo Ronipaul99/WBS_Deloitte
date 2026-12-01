@@ -27,6 +27,7 @@ class SubmissionConfiguration:
     connect_timeout: float
     total_timeout: float
     maximum_bytes: int
+    idempotency_key: UUID | None = None
 
     @property
     def fingerprint(self) -> str:
@@ -67,6 +68,14 @@ async def submit_document(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> SubmissionAcknowledgement:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+        "X-API-Key": config.key,
+    }
+    if config.idempotency_key is not None:
+        headers["Idempotency-Key"] = str(config.idempotency_key)
     try:
         async with asyncio.timeout(config.total_timeout):
             async with httpx.AsyncClient(
@@ -79,12 +88,7 @@ async def submit_document(
                 async with client.stream(
                     "POST",
                     ORIGIN + PATH,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                        "Accept-Encoding": "identity",
-                        "X-API-Key": config.key,
-                    },
+                    headers=headers,
                     json=SubmissionBody(document_id=document_id).model_dump(mode="json"),
                 ) as response:
                     if response.status_code not in {200, 201, 202}:

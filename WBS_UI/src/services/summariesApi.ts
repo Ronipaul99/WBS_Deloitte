@@ -56,7 +56,8 @@ export function validateSummaryStatus(value: ExternalSummaryStatus, documentId: 
     || (value.result_state === 'IMPORTED'
       ? (!value.summary_id || !uuid.test(value.summary_id) || !Number.isSafeInteger(value.summary_revision) || (value.summary_revision ?? 0) < 1
         || value.binding_state !== 'VERIFIED' || !value.job_id || !['COMPLETED', 'completed'].includes(value.provider_status ?? ''))
-      : value.summary_id !== null || value.summary_revision !== null) || value.can_retry !== false || value.can_cancel !== false
+      : value.summary_id !== null || value.summary_revision !== null) || typeof value.can_retry !== 'boolean' || value.can_cancel !== false
+    || (value.can_retry && (value.binding_state === 'VERIFIED' || value.binding_state === 'STALE' || value.result_state === 'IMPORTED'))
     || (value.binding_state === 'VERIFIED' && value.job_id === null)
     || (['IMPORT_PENDING', 'IMPORTED'].includes(value.result_state) && (value.status !== 'COMPLETED' || value.progress !== 100))
     || (value.status === 'COMPLETED' && (value.progress !== 100 || !['IMPORT_PENDING', 'IMPORTED'].includes(value.result_state)))) {
@@ -74,6 +75,18 @@ export async function getSummaryRequestStatus(tenantId: string, documentId: stri
     `/tenants/${tenantId}/documents/${documentId}/summary/requests/${requestId}?workflow_id=${workflowId}`, { signal },
   );
   return validateSummaryStatus(value, documentId, workflowId, requestId, expectedJobId);
+}
+
+export async function retrySummaryRequest(tenantId: string, documentId: string, requestId: string,
+  workflowId: string, signal?: AbortSignal): Promise<ExternalSummaryStatus> {
+  if (![tenantId, documentId, requestId, workflowId].every((id) => uuid.test(id))) {
+    throw new Error('The saved summary request identity is unavailable.');
+  }
+  const value = await apiRequest<ExternalSummaryStatus>(
+    `/tenants/${tenantId}/documents/${documentId}/summary/requests/${requestId}/retry?workflow_id=${workflowId}`,
+    { method: 'POST', signal },
+  );
+  return validateSummaryStatus(value, documentId, workflowId, requestId);
 }
 
 export async function getSummary(

@@ -184,6 +184,31 @@ async def external_summary_status(
         raise HTTPException(503, detail="Summary status is temporarily unavailable.") from None
 
 
+@router.post("/requests/{request_id}/retry", response_model=ExternalSummaryStatus)
+async def retry_external_summary(
+    document_id: UUID,
+    request_id: UUID,
+    workflow_id: UUID,
+    background_tasks: BackgroundTasks,
+    context: TenantContext = Depends(require_permission(Permission.SUMMARY_UPDATE)),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.services.external_summary_tracking import retry_submission
+
+    try:
+        result, queued = await retry_submission(db, context, document_id, request_id, workflow_id)
+        await db.commit()
+    except SQLAlchemyError:
+        await db.rollback()
+        raise HTTPException(503, detail="Summary retry is temporarily unavailable.") from None
+    if queued:
+        await publish_submission(context.tenant.id, result.request_id, background_tasks, settings)
+    return result
+
+
 class LegacySummaryUpdate(SummaryUpdate):
     model_config = ConfigDict(extra="forbid")
 

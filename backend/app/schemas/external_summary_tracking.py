@@ -30,7 +30,7 @@ class ExternalSummaryStatus(BaseModel):
     summary_revision: int | None = Field(default=None, ge=1)
     error_code: str | None = None
     error_message: str | None = None
-    can_retry: Literal[False] = False
+    can_retry: bool = False
     can_cancel: Literal[False] = False
 
     @model_validator(mode="after")

@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 're
 import { ArrowLeft, FileText, RefreshCw } from 'lucide-react';
 import { useAuth } from '../auth/authContext';
 import { PERMISSIONS } from '../auth/permissions';
-import { getSummaryRequestStatus, validateSummaryStatus, getSummary, assertImportedWorkflowSummary } from '../services/summariesApi';
+import { getSummaryRequestStatus, retrySummaryRequest, validateSummaryStatus, getSummary, assertImportedWorkflowSummary } from '../services/summariesApi';
 import { getWorkflow } from '../services/documentWorkflowsApi';
 import { sessionFromState } from '../services/workflowApi';
 import { pollResource } from '../services/polling';
@@ -34,11 +34,13 @@ const phaseLabels = {
   invalid: 'Summary result could not be validated',
   stale: 'Source or configuration changed',
   unavailable: 'Status unavailable',
+  missing: 'Summary job did not appear',
 };
 
 function summaryPhase(reported: Props['initial']): keyof typeof phaseLabels {
   const value = 'binding_state' in reported ? reported : null;
   if (value?.binding_state === 'STALE' || value?.result_state === 'STALE') return 'stale';
+  if (value?.error_code === 'SUMMARY_JOB_VISIBILITY_EXPIRED') return 'missing';
   if (reported.submission_state === 'SUBMISSION_UNKNOWN') return 'unknown';
   if (reported.submission_state === 'REJECTED') return 'rejected';
   if (reported.status === 'FAILED') return 'failed';
@@ -56,7 +58,7 @@ function summaryPhase(reported: Props['initial']): keyof typeof phaseLabels {
 }
 
 const terminalPhases = new Set<keyof typeof phaseLabels>([
-  'unknown', 'rejected', 'failed', 'cancelled', 'invalid', 'stale', 'unavailable', 'imported',
+  'unknown', 'rejected', 'failed', 'cancelled', 'invalid', 'stale', 'unavailable', 'missing', 'imported',
 ]);
 
 function initialStatus(initial: Props['initial'], state: WorkflowState) {
@@ -82,16 +84,22 @@ export default function ExternalSummaryProgress({ tenantId, state, initial, timi
   const [observation, setObservation] = useState<'watching' | 'reconnecting' | 'unavailable' | 'access-failure' | 'stopped'>('watching');
   const [check, setCheck] = useState(0);
   const [checking, setChecking] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState('');
   const [refreshEvents] = useState(() => new EventTarget());
   const [timing] = useState(() => submissionTiming?.requestId === initial.request_id
     ? submissionTiming : new SummaryTiming());
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const knownJob = useRef(view?.binding_state === 'VERIFIED' ? view.job_id : null);
   const observer = useRef<AbortController | null>(null);
+  const retryRequest = useRef<AbortController | null>(null);
   const needsLookup = useRef(false);
   const resumeReview = useEffectEvent(onResumed);
 
-  useLayoutEffect(() => () => observer.current?.abort(), []);
+  useLayoutEffect(() => () => {
+    observer.current?.abort();
+    retryRequest.current?.abort();
+  }, []);
   const finished = observation === 'stopped' || observation === 'access-failure';
   useEffect(() => {
     if (!canRead || finished) return;
@@ -199,9 +207,37 @@ export default function ExternalSummaryProgress({ tenantId, state, initial, timi
   const phase = view ? summaryPhase(view) : 'binding_state' in initial ? 'unavailable' : summaryPhase(initial);
   const heading = phaseLabels[phase];
   const staleRead = observation === 'reconnecting' || observation === 'unavailable';
+  const showRetry = view?.can_retry === true && can(PERMISSIONS.SUMMARY_UPDATE);
   const verified = view?.binding_state === 'VERIFIED';
   const status = observation === 'reconnecting' ? 'Status read unavailable. Reconnecting to the saved request.'
     : observation === 'unavailable' ? 'Status read unavailable. Showing the last known update.' : heading;
+  const retry = async () => {
+    if (!showRetry || staleRead || retryRequest.current) return;
+    const controller = new AbortController();
+    retryRequest.current = controller;
+    observer.current?.abort();
+    setRetrying(true);
+    setRetryError('');
+    try {
+      const next = await retrySummaryRequest(tenantId, state.document_id, initial.request_id, state.workflow_id, controller.signal);
+      if (controller.signal.aborted) return;
+      if (next.binding_state === 'VERIFIED') knownJob.current = next.job_id;
+      recordStatus(timing, next);
+      setLastRead({ value: next, observedAt: Date.now() });
+      setObservation('watching');
+    } catch {
+      if (!controller.signal.aborted) {
+        setRetryError('Retry could not be confirmed. Checking the saved request.');
+        setObservation('unavailable');
+      }
+    } finally {
+      retryRequest.current = null;
+      if (!controller.signal.aborted) {
+        setRetrying(false);
+        setCheck((value) => value + 1);
+      }
+    }
+  };
   return <section className="workflow-checkpoint" aria-labelledby="external-summary-title">
     <button type="button" className="workflow-back" onClick={onBack}><ArrowLeft size={15} aria-hidden="true" />Back to project</button>
     <header className="workflow-checkpoint-header"><div>
@@ -231,6 +267,7 @@ export default function ExternalSummaryProgress({ tenantId, state, initial, timi
         {phase === 'saving' && <div className="workflow-notice"><p>Result import is pending. Review opens once the summary is saved.</p></div>}
         {phase === 'running' && view?.progress === 100 && <div className="workflow-notice"><p>The service still reports running. 100% progress alone does not confirm completion.</p></div>}
         {view?.error_code && <p className="workflow-alert" role="alert">{view.error_message ?? 'This request needs attention in its saved workflow.'} ({view.error_code})</p>}
+        {retryError && <p className="workflow-alert" role="alert">{retryError}</p>}
         {staleRead && <p className="workflow-notice">Check status to read this same request again. No new summary will be submitted.</p>}
         <dl className="summary-progress-details">
           <div><dt>Request ID</dt><dd>{initial.request_id}</dd></div>
@@ -244,9 +281,14 @@ export default function ExternalSummaryProgress({ tenantId, state, initial, timi
           {view && <div><dt>Last update</dt><dd><time dateTime={view.updated_at}>{new Date(view.updated_at).toLocaleString()}</time></dd></div>}
         </dl>
       </div>
-      <footer className="workflow-panel-footer"><p className="workflow-meta">Remote retry and cancellation are unavailable.</p>
-        <button type="button" className="workflow-button workflow-button-secondary" disabled={checking || observation === 'watching'}
+      <footer className="workflow-panel-footer">
+        {showRetry && <button type="button" className="workflow-button workflow-button-primary"
+          disabled={retrying || staleRead} onClick={() => void retry()}>
+          <RefreshCw size={14} aria-hidden="true" />{retrying ? 'Retrying summary generation…' : 'Retry summary generation'}
+        </button>}
+        <button type="button" className="workflow-button workflow-button-secondary" disabled={retrying || checking || observation === 'watching'}
           onClick={() => {
+            setRetryError('');
             if (observation === 'reconnecting') refreshEvents.dispatchEvent(new Event('refresh'));
             else { setChecking(true); setCheck((value) => value + 1); }
           }}>

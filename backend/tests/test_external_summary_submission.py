@@ -1,6 +1,7 @@
 """Synthetic Step 1 checks. Run --noconftest -p tests.upload_transaction_support."""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -72,7 +73,9 @@ class BytesStream(httpx.AsyncByteStream):
         yield self.data
 
 
-async def transport_ack(document_id, payload=None, *, status=202, headers=None):
+async def transport_ack(
+    document_id, payload=None, *, status=202, headers=None, idempotency_key=None
+):
     captured = []
 
     def handler(request):
@@ -83,15 +86,16 @@ async def transport_ack(document_id, payload=None, *, status=202, headers=None):
             stream=BytesStream(json.dumps(payload or acknowledgement(document_id)).encode()),
         )
 
-    result = await submit_document(
-        document_id, submission_configuration(policy()), transport=httpx.MockTransport(handler)
-    )
+    config = replace(submission_configuration(policy()), idempotency_key=idempotency_key)
+    result = await submit_document(document_id, config, transport=httpx.MockTransport(handler))
     return result, captured
 
 
-async def test_fixed_transport_and_acknowledgement():
+@pytest.mark.parametrize("use_key", [False, True])
+async def test_fixed_transport_and_acknowledgement(use_key):
     document = uuid4()
-    ack, requests = await transport_ack(document)
+    key = uuid4() if use_key else None
+    ack, requests = await transport_ack(document, idempotency_key=key)
     assert ack.document_id == document
     assert len(requests) == 1
     request = requests[0]
@@ -101,6 +105,7 @@ async def test_fixed_transport_and_acknowledgement():
     assert request.method == "POST"
     assert json.loads(request.content) == {"document_id": str(document)}
     assert request.headers["x-api-key"] == SYNTHETIC_KEY
+    assert request.headers.get("idempotency-key") == (str(key) if key else None)
     assert request.headers["accept-encoding"] == "identity"
     assert SYNTHETIC_KEY not in repr(submission_configuration(policy()))
     assert "external_summary_api_key" not in policy().model_dump()
@@ -472,7 +477,7 @@ def test_submission_migration_upgrade_downgrade_isolated():
 
     config = Config("alembic.ini")
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_heads() == ["f05c8e31b742"]
+    assert scripts.get_heads() == ["c5d29e7a14b8"]
     assert scripts.get_revision("d82f6a913b70").down_revision == "c92e6b4a710d"
     path = Path("migrations/versions/d82f6a913b70_external_summary_submission_intents.py")
     spec = importlib.util.spec_from_file_location("isolated_summary_migration", path)
@@ -494,7 +499,11 @@ def test_submission_migration_upgrade_downgrade_isolated():
                     assert {
                         column["name"]
                         for column in inspect(connection).get_columns(model.__tablename__)
-                    } == set(model.__table__.columns.keys()) - {"database_verified_at"}
+                    } == set(model.__table__.columns.keys()) - {
+                        "database_verified_at",
+                        "manual_retry_count",
+                        "provider_idempotency",
+                    }
                 migration.downgrade()
         assert connection.exec_driver_sql("SELECT count(*) FROM tenants").scalar() == 1
     engine.dispose()

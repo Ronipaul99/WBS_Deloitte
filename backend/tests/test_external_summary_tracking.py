@@ -12,7 +12,9 @@ from app.db.session import SessionLocal, engine, ensure_tenant_transaction
 from app.models.document_workflows import DocumentWorkflow
 from app.models.domain import Document, DocumentSummary, Job, TenantMembership
 from app.models.external_summary import SummaryApiRequest
+from app.schemas.external_summary import SubmissionAcknowledgement
 from app.services import external_summary_tracking as tracking
+from app.services.external_summary_submission import process_submission
 from tests.test_document_deduplication_api import get_state
 from tests.test_document_deduplication_api import workspace as workspace  # noqa: F401
 from tests.test_external_summary_submission import acknowledgement, submit_route  # noqa: F401
@@ -74,6 +76,13 @@ def status(client, workspace, created, request_id, **params):
     return client.get(
         f"/api/v1/tenants/{workspace}/documents/{created['document_id']}/summary/requests/{request_id}",
         params=params,
+    )
+
+
+def retry(client, workspace, created, request_id):
+    return client.post(
+        f"/api/v1/tenants/{workspace}/documents/{created['document_id']}/summary/requests/{request_id}/retry",
+        params={"workflow_id": created["workflow_id"]},
     )
 
 
@@ -190,12 +199,89 @@ async def test_missing_visibility_grace_then_exact_recovery(client, workspace, a
         request = await db.get(SummaryApiRequest, request_id)
         request.updated_at = datetime.now(UTC) - timedelta(seconds=601)
         await db.commit()
-    assert (
-        status(client, workspace, created, request_id).json()["error_code"]
-        == "SUMMARY_JOB_VISIBILITY_EXPIRED"
-    )
+    missing = status(client, workspace, created, request_id).json()
+    assert missing["error_code"] == "SUMMARY_JOB_VISIBILITY_EXPIRED"
+    assert not missing["can_retry"]
     await external_job(workspace, created, job_id)
     assert status(client, workspace, created, request_id).json()["binding_state"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("late_job", [None, "before_click", "before_dispatch"])
+async def test_idempotent_retry_resumes_late_job_or_replays_same_key(
+    client,
+    workspace,
+    prepared,
+    monkeypatch,
+    late_job,
+):
+    created, publisher = prepared
+    monkeypatch.setattr(get_settings(), "external_summary_provider_idempotency_enabled", True)
+    request_id = UUID(submit_route(client, workspace, created).json()["request_id"])
+    job_id = uuid4()
+    keys = []
+
+    async def provider(document_id, config):
+        keys.append(config.idempotency_key)
+        return SubmissionAcknowledgement.model_validate(
+            acknowledgement(document_id, job_id=str(job_id), result_url=None)
+        )
+
+    await process_submission(UUID(workspace), request_id, submit=provider)
+    assert not status(client, workspace, created, request_id).json()["can_retry"]
+    async with SessionLocal() as db:
+        request = await db.get(SummaryApiRequest, request_id)
+        request.updated_at = datetime.now(UTC) - timedelta(seconds=601)
+        await db.commit()
+    assert status(client, workspace, created, request_id).json()["can_retry"]
+    if late_job == "before_click":
+        await external_job(workspace, created, job_id)
+
+    first = retry(client, workspace, created, request_id)
+    assert first.status_code == 200, first.text
+    assert first.json()["request_id"] == str(request_id)
+    assert not first.json()["can_retry"]
+    if late_job == "before_click":
+        assert first.json()["job_id"] == str(job_id) and first.json()["binding_state"] == "VERIFIED"
+        assert publisher.await_count == 1 and keys == [request_id]
+        return
+
+    assert first.json()["submission_state"] == "SUBMIT_PENDING"
+    assert retry(client, workspace, created, request_id).status_code == 200
+    assert publisher.await_count == 2
+    if late_job == "before_dispatch":
+        await external_job(workspace, created, job_id)
+    await process_submission(UUID(workspace), request_id, submit=provider)
+    assert keys == ([request_id] if late_job else [request_id, request_id])
+    saved = status(client, workspace, created, request_id).json()
+    assert saved["job_id"] == str(job_id)
+    assert not saved["can_retry"]
+
+
+@pytest.mark.parametrize("outcome", ["unsent", "unknown"])
+async def test_retry_distinguishes_exhausted_pre_send_from_unknown(
+    client, workspace, prepared, outcome
+):
+    created, publisher = prepared
+    request_id = UUID(submit_route(client, workspace, created).json()["request_id"])
+    async with SessionLocal() as db:
+        request = await db.get(SummaryApiRequest, request_id)
+        request.state = "REJECTED" if outcome == "unsent" else "SUBMISSION_UNKNOWN"
+        request.error_code = (
+            "EXTERNAL_SUMMARY_ATTEMPTS"
+            if outcome == "unsent"
+            else "EXTERNAL_SUMMARY_SUBMISSION_UNKNOWN"
+        )
+        request.attempt_count = 5
+        await db.commit()
+    assert status(client, workspace, created, request_id).json()["can_retry"] is (
+        outcome == "unsent"
+    )
+    result = retry(client, workspace, created, request_id)
+    assert result.status_code == 200, result.text
+    assert result.json()["submission_state"] == (
+        "SUBMIT_PENDING" if outcome == "unsent" else "SUBMISSION_UNKNOWN"
+    )
+    assert publisher.await_count == (2 if outcome == "unsent" else 1)
 
 
 async def test_inconsistent_completion_deadline_cannot_be_extended_by_heartbeat(
@@ -469,7 +555,7 @@ def test_step2_migration_upgrade_recovery_preserves_existing_data():
     from app.models.external_summary import SummarySubmissionKey, SummaryWorkflowBinding
     from tests.external_summary_schema_support import pre_import_metadata
 
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == ["f05c8e31b742"]
+    assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == ["c5d29e7a14b8"]
 
     def load(name):
         path = next(Path("migrations/versions").glob(name + "*.py"))
@@ -479,6 +565,7 @@ def test_step2_migration_upgrade_recovery_preserves_existing_data():
         return module
 
     first, second = load("d82f6a913b70"), load("e94b7d20a631")
+    retry_migration = load("c5d29e7a14b8")
     exclude = {"summary_api_requests", "summary_submission_keys", "summary_workflow_bindings"}
     metadata = pre_import_metadata(exclude)
     workflow_table = metadata.tables["document_workflows"]
@@ -503,11 +590,19 @@ def test_step2_migration_upgrade_recovery_preserves_existing_data():
                 for model in (SummaryApiRequest, SummarySubmissionKey, SummaryWorkflowBinding):
                     assert {
                         column["name"] for column in inspect(conn).get_columns(model.__tablename__)
-                    } == set(model.__table__.columns.keys())
+                    } == set(model.__table__.columns.keys()) - {
+                        "manual_retry_count",
+                        "provider_idempotency",
+                    }
                 assert any(
                     constraint["name"] == "fk_summary_binding_workflow"
                     for constraint in inspect(conn).get_foreign_keys("summary_workflow_bindings")
                 )
+                retry_migration.upgrade()
+                assert {
+                    column["name"] for column in inspect(conn).get_columns("summary_api_requests")
+                } == set(SummaryApiRequest.__table__.columns.keys())
+                retry_migration.downgrade()
                 second.downgrade()
             assert conn.exec_driver_sql("SELECT count(*) FROM tenants").scalar() == 1
     isolated.dispose()

@@ -18,12 +18,14 @@ from app.models.external_summary import (
 )
 from app.schemas.external_summary_tracking import ExternalSummaryStatus
 from app.services.document_content import database_now, utc
+from app.services.document_workflow_resume import scoped_document
 from app.services.external_summary_observability import record_summary_phase
-from app.services.external_summary_submission import authorized_inputs
+from app.services.external_summary_submission import authorized_inputs, recover_acknowledged_job
 from app.services.external_summary_transport import SubmissionFailure, submission_configuration
 
 EXTERNAL_TYPE = "DOCUMENT_SUMMERIZATION"
 READ_PERMISSIONS = frozenset({Permission.SUMMARY_READ, Permission.JOB_READ})
+MAX_MANUAL_RETRIES = 2
 
 
 def job_scope(db, record):
@@ -104,6 +106,33 @@ def failure(view, code, *, stale=False):
     )
 
 
+def can_retry_submission(record, permissions, settings, now):
+    replay_allowed = (
+        record.provider_idempotency and settings.external_summary_provider_idempotency_enabled
+    )
+    if (
+        Permission.SUMMARY_UPDATE not in permissions
+        or record.database_verified_at is not None
+        or record.manual_retry_count >= MAX_MANUAL_RETRIES
+        or (record.acknowledgement and not replay_allowed)
+    ):
+        return False
+    if record.state == "REJECTED":
+        return record.error_code == "EXTERNAL_SUMMARY_ATTEMPTS"
+    grace = timedelta(seconds=settings.external_summary_job_visibility_grace_seconds)
+    if now <= utc(record.updated_at) + grace:
+        return False
+    if record.state == "ACKNOWLEDGED":
+        return replay_allowed and (
+            record.acknowledgement.get("job_id") == str(record.external_job_id)
+        )
+    return (
+        record.state == "SUBMIT_PENDING"
+        and utc(record.available_at) <= now
+        and record.error_code in {None, "EXTERNAL_SUMMARY_CONNECT"}
+    )
+
+
 async def read_status(
     db,
     tenant_id: UUID,
@@ -126,6 +155,13 @@ async def read_status(
     )
     if record is None:
         raise HTTPException(404, detail="Summary request not found.")
+    try:
+        locked_document = await scoped_document(db, tenant_id, document_id, lock=True)
+    except HTTPException:
+        locked_document = None
+    if locked_document is not None:
+        # Retry can reset the pending request while this lookup is waiting on the document lock.
+        await db.refresh(record)
     target_workflow = workflow_id or record.workflow_id
     view = ExternalSummaryStatus(
         request_id=record.id,
@@ -148,6 +184,8 @@ async def read_status(
     )
     if binding is None:
         return failure(view, "SUMMARY_ASSOCIATION_MISSING")
+    if locked_document is None:
+        return failure(view, "SUMMARY_SOURCE_OR_AUTHORIZATION_CHANGED", stale=True)
     imported = await db.scalar(
         select(SummaryResultImport).where(
             SummaryResultImport.request_id == request_id,
@@ -181,6 +219,7 @@ async def read_status(
             record.created_by,
             document_id,
             target_workflow,
+            locked_document=locked_document,
             **kwargs,
         )
     except HTTPException:
@@ -194,8 +233,9 @@ async def read_status(
         return failure(view, "SUMMARY_INPUTS_CHANGED", stale=True)
     # Reading history does not require a key, but changed configured policy cannot
     # silently bless a different endpoint. Missing configuration is truthful unavailable.
+    settings = get_settings()
     try:
-        if submission_configuration(get_settings()).fingerprint != record.config_digest:
+        if submission_configuration(settings).fingerprint != record.config_digest:
             return failure(view, "SUMMARY_CONFIGURATION_CHANGED", stale=True)
     except SubmissionFailure:
         return failure(view, "SUMMARY_CONFIGURATION_UNAVAILABLE")
@@ -208,10 +248,22 @@ async def read_status(
     ) or (binding.verified_at is not None and workflow.summary_job_id != record.external_job_id):
         return failure(view, "SUMMARY_CHECKPOINT_CHANGED", stale=True)
 
-    if record.state in {"SUBMISSION_UNKNOWN", "REJECTED"}:
-        return failure(view, "SUMMARY_SUBMISSION_UNAVAILABLE")
+    if (
+        bind
+        and record.acknowledgement
+        and record.state in {"SUBMIT_PENDING", "REJECTED", "SUBMISSION_UNKNOWN"}
+    ):
+        await recover_acknowledged_job(db, record)
+        view = view.model_copy(
+            update={"submission_state": record.state, "job_id": record.external_job_id}
+        )
     if record.state != "ACKNOWLEDGED":
-        return view
+        now = await database_now(db)
+        if record.state in {"SUBMISSION_UNKNOWN", "REJECTED"}:
+            view = failure(view, "SUMMARY_SUBMISSION_UNAVAILABLE")
+        return view.model_copy(
+            update={"can_retry": can_retry_submission(record, permissions, settings, now)}
+        )
     if record.external_job_id is None:
         return failure(view, "SUMMARY_ACKNOWLEDGEMENT_INVALID")
 
@@ -232,7 +284,7 @@ async def read_status(
         )
     ).first()
     now = await database_now(db)
-    grace = timedelta(seconds=get_settings().external_summary_job_visibility_grace_seconds)
+    grace = timedelta(seconds=settings.external_summary_job_visibility_grace_seconds)
     if row is None:
         # Same-tenant existence can distinguish a wrong contract without exposing
         # foreign-tenant existence. RLS-hidden rows are indistinguishable from missing.
@@ -248,7 +300,12 @@ async def read_status(
             return failure(view, "SUMMARY_VERIFIED_JOB_MISSING")
         if now <= utc(record.updated_at) + grace:
             return view.model_copy(update={"binding_state": "WAITING_FOR_JOB"})
-        return failure(view, "SUMMARY_JOB_VISIBILITY_EXPIRED")
+        return failure(view, "SUMMARY_JOB_VISIBILITY_EXPIRED").model_copy(
+            update={
+                "can_retry": can_retry_submission(record, permissions, settings, now),
+                "error_message": "The summary job did not appear within the expected time.",
+            }
+        )
     try:
         metadata = JobMetadata.model_validate(
             {
@@ -263,7 +320,7 @@ async def read_status(
         )
     except ValidationError:
         return failure(view, "SUMMARY_JOB_METADATA_INVALID")
-    secret = get_settings().external_summary_api_key
+    secret = settings.external_summary_api_key
     step = metadata.current_step or ""
     if any(ord(c) < 32 for c in step) or (secret and secret.get_secret_value() in step):
         return failure(view, "SUMMARY_JOB_METADATA_INVALID")
@@ -334,6 +391,56 @@ async def read_status(
             }
         )
     return view
+
+
+async def retry_submission(db, context, document_id, request_id, workflow_id):
+    from app.services.external_summary_review import revalidate_review_authorization
+
+    tenant_id = context.tenant.id
+    await ensure_tenant_transaction(db, tenant_id)
+    await scoped_document(db, tenant_id, document_id, lock=True)
+    await revalidate_review_authorization(db, context, Permission.SUMMARY_UPDATE)
+    record = await db.scalar(
+        select(SummaryApiRequest)
+        .where(
+            SummaryApiRequest.id == request_id,
+            SummaryApiRequest.tenant_id == tenant_id,
+            SummaryApiRequest.document_id == document_id,
+        )
+        .with_for_update()
+    )
+    if record is None:
+        raise HTTPException(404, detail="Summary request not found.")
+    view = await read_status(
+        db,
+        tenant_id,
+        document_id,
+        request_id,
+        context.permissions,
+        workflow_id=workflow_id,
+        bind=True,
+    )
+    if not view.can_retry:
+        return view, False
+
+    now = await database_now(db)
+    if record.state != "SUBMIT_PENDING":
+        record.attempt_count = 0
+    record.state = "SUBMIT_PENDING"
+    record.external_job_id = None
+    record.manual_retry_count += 1
+    record.error_code = None
+    record.available_at = record.updated_at = now
+    return ExternalSummaryStatus(
+        request_id=request_id,
+        document_id=document_id,
+        workflow_id=workflow_id,
+        job_id=None,
+        submission_state=record.state,
+        binding_state="PENDING",
+        status="QUEUED",
+        updated_at=now,
+    ), True
 
 
 async def reject_generic_external_access(db, tenant_id, job_id):

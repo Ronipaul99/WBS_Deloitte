@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     tasks_eager: bool = True
     external_summary_enabled: bool = False
+    external_summary_provider_idempotency_enabled: bool = False
     external_summary_base_url: str = ""
     external_summary_api_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     external_summary_connect_timeout_seconds: float = Field(default=5, ge=1, le=15)

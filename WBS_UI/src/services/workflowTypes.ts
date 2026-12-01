@@ -293,7 +293,7 @@ export interface ExternalSummaryStatus {
   summary_revision: number | null;
   error_code: string | null;
   error_message: string | null;
-  can_retry: false;
+  can_retry: boolean;
   can_cancel: false;
 }
 
