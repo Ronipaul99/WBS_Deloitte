@@ -139,13 +139,22 @@ export function assertImportedSummary(summary: SummaryResponse, status: External
     || summary.provenance.job_id !== status.job_id) throw new Error('The imported summary does not match this saved request. Refresh saved status.');
 }
 
+export function canOpenSavedSummary(checkpoint: WorkflowState): boolean {
+  const summary = checkpoint.external_summary;
+  return checkpoint.resume_screen === 'doc_summary' || (
+    checkpoint.resume_screen === 'checkpoint' && checkpoint.failed_stage === 'generation'
+    && !checkpoint.source_requires_processing && summary?.result_state === 'IMPORTED'
+    && summary.summary_id === checkpoint.summary_id && summary.summary_revision === checkpoint.summary_revision
+  );
+}
+
 export function assertImportedWorkflowSummary(
   summary: SummaryResponse,
   checkpoint: WorkflowState,
   scope: { tenantId: string; workflowId: string; projectId: string; documentId: string; expected?: ExternalSummaryStatus | null },
 ): asserts summary is StructuredSummaryResponse {
   const status = checkpoint.external_summary;
-  if (!isStructuredSummary(summary) || !status || checkpoint.resume_screen !== 'doc_summary'
+  if (!isStructuredSummary(summary) || !status || !canOpenSavedSummary(checkpoint)
     || checkpoint.workflow_id !== scope.workflowId || checkpoint.document_id !== scope.documentId
     || checkpoint.project_id !== scope.projectId || checkpoint.document.tenant_id !== scope.tenantId
     || summary.tenant_id !== scope.tenantId || checkpoint.summary_id !== summary.id

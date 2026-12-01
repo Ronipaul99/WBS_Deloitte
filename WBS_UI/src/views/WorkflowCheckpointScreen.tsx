@@ -178,7 +178,7 @@ export default function WorkflowCheckpointScreen({ tenantId, state, onResumed, o
     }
   };
   const external = state.external_summary ?? submission;
-  if (external) return <ExternalSummaryProgress
+  if (external && (!state.failed_stage || state.failed_stage === 'summary')) return <ExternalSummaryProgress
     key={`${tenantId}:${state.project_id}:${state.document_id}:${state.workflow_id}:${state.processing_run_id}:${external.request_id}`}
     tenantId={tenantId} state={state} initial={external} timing={summaryTiming}
     onBack={onBack} onResumed={onResumed} />;

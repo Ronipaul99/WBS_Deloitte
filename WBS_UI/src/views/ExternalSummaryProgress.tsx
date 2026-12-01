@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 're
 import { ArrowLeft, FileText, RefreshCw } from 'lucide-react';
 import { useAuth } from '../auth/authContext';
 import { PERMISSIONS } from '../auth/permissions';
-import { getSummaryRequestStatus, retrySummaryRequest, validateSummaryStatus, getSummary, assertImportedWorkflowSummary } from '../services/summariesApi';
+import { getSummaryRequestStatus, retrySummaryRequest, validateSummaryStatus, getSummary, assertImportedWorkflowSummary, canOpenSavedSummary } from '../services/summariesApi';
 import { getWorkflow } from '../services/documentWorkflowsApi';
 import { sessionFromState } from '../services/workflowApi';
 import { pollResource } from '../services/polling';
@@ -94,7 +94,7 @@ export default function ExternalSummaryProgress({ tenantId, state, initial, timi
   const observer = useRef<AbortController | null>(null);
   const retryRequest = useRef<AbortController | null>(null);
   const needsLookup = useRef(false);
-  const resumeReview = useEffectEvent(onResumed);
+  const resumeWorkflow = useEffectEvent(onResumed);
 
   useLayoutEffect(() => () => {
     observer.current?.abort();
@@ -176,14 +176,18 @@ export default function ExternalSummaryProgress({ tenantId, state, initial, timi
         const fresh = await readCheckpoint(controller.signal);
         if (fresh.external_summary?.result_state !== 'IMPORTED'
           || fresh.summary_id !== next.summary_id || fresh.summary_revision !== next.summary_revision) throw new Error('Imported workflow identity changed.');
+        const session = await sessionFromState(tenantId, fresh, controller.signal);
+        if (!canOpenSavedSummary(fresh)) {
+          if (!controller.signal.aborted) resumeWorkflow(session);
+          return;
+        }
         const summary = await getSummary(tenantId, state.document_id, controller.signal);
         assertImportedWorkflowSummary(summary, fresh, {
           tenantId, workflowId: state.workflow_id, projectId: state.project_id, documentId: state.document_id, expected: next,
         });
-        const session = await sessionFromState(tenantId, fresh, controller.signal);
         if (!controller.signal.aborted) {
           timing.record('review-data-ready');
-          resumeReview({ ...session, summaryReview: { summary, timing } });
+          resumeWorkflow({ ...session, summaryReview: { summary, timing } });
         }
       } else setObservation('stopped');
     })

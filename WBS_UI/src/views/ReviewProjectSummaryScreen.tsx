@@ -47,6 +47,7 @@ export type ReviewProjectSummaryScreenProps = {
   initialReview?: WorkflowSession['summaryReview'];
   navigationGuardRef?: RefObject<((proceed: () => void) => void) | null>;
   onProceedToAnalyze?: (generationJobId: string, summaryId: string, workflowId?: string | null) => void;
+  onViewWbsStatus?: () => void;
   onDiscard?: () => void;
 };
 
@@ -88,6 +89,7 @@ export default function ReviewProjectSummaryScreen({
   initialReview,
   navigationGuardRef,
   onProceedToAnalyze,
+  onViewWbsStatus,
   onDiscard,
 }: ReviewProjectSummaryScreenProps) {
   const { can } = useAuth();
@@ -339,6 +341,11 @@ export default function ReviewProjectSummaryScreen({
         </p>
       </header>
 
+      {onViewWbsStatus && <div className="wbs-error-banner" role="status">
+        <AlertTriangle size={16} aria-hidden="true" />
+        <span>The summary is saved. The WBS step needs attention.</span>
+      </div>}
+
       {/* Dynamic Horizontal Flow Stepper */}
       <div className="wbs-rev-flow-stepper">
         {WORKFLOW_STAGES.map((stage, idx) => {
@@ -552,6 +559,11 @@ export default function ReviewProjectSummaryScreen({
             {isProceeding ? <><Loader2 size={14} className="wbs-spinner" /><span>Starting...</span></> : <><span>Generate WBS</span> <ArrowRight size={14} /></>}
           </button>
         )}
+        {onViewWbsStatus && <button type="button" className="wbs-rev-btn-generate"
+          disabled={isSaving || isProceeding} onClick={() => {
+            if (navigationGuardRef?.current) navigationGuardRef.current(onViewWbsStatus);
+            else onViewWbsStatus();
+          }}>View WBS status <ArrowRight size={14} aria-hidden="true" /></button>}
       </div>
       {confirm && <WorkflowDialog eyebrow="Unsaved draft" icon={<AlertTriangle size={25} />} children={<p>Choose Keep editing to preserve your local text.</p>} title={confirm === 'refresh' ? 'Review saved version?' : 'Discard unsaved changes?'} description="Your unsaved text will be discarded. Original generated evidence remains saved." onClose={() => { setConfirm(null); pendingNavigation.current = null; }}
         footer={<><button type="button" className="workflow-button workflow-button-secondary" onClick={() => { setConfirm(null); pendingNavigation.current = null; }}>Keep editing</button><button type="button" className="workflow-button workflow-button-primary" onClick={() => { const action = confirm; setConfirm(null); if (action === 'refresh') setRetryNonce((n) => n + 1); else { const proceed = pendingNavigation.current; pendingNavigation.current = null; if (proceed) proceed(); else onDiscard?.(); } }}>Discard changes</button></>} />}

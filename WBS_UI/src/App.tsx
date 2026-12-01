@@ -31,6 +31,7 @@ import { ApiError } from './services/apiClient';
 import { startGeneration } from './services/generationsApi';
 import { startValidation } from './services/validationsApi';
 import { restoreWorkflow, resumeWorkflow } from './services/workflowApi';
+import { canOpenSavedSummary } from './services/summariesApi';
 import WorkflowCheckpointScreen from './views/WorkflowCheckpointScreen';
 import {
   clearWorkflowContext,
@@ -93,6 +94,11 @@ export type ScreenType =
   | 'analyzing'
   | 'results'
   | 'validation';
+
+function workflowResumeScreen(session: WorkflowSession): ScreenType {
+  const checkpoint = session.recovery;
+  return checkpoint && canOpenSavedSummary(checkpoint) ? 'doc_summary' : checkpoint?.resume_screen ?? 'doc_processing';
+}
 
 export default function App() {
   const {
@@ -337,7 +343,7 @@ function WorkspaceApp({
         setWorkflow(session);
         setActiveTab('projects');
         setProjectScreen('wbs');
-        setCurrentScreen(session.recovery?.resume_screen ?? 'doc_processing');
+        setCurrentScreen(workflowResumeScreen(session));
         saveWorkflowContext(activeTenant.id, session);
       })
       .catch((reason: unknown) => {
@@ -410,7 +416,7 @@ function WorkspaceApp({
     saveWorkflowContext(activeTenant.id, session);
     setSelectedProject(session.project);
     setWorkflow(fromCompletion ? { ...session, fromCompletion } : session);
-    setCurrentScreen(session.recovery?.resume_screen ?? 'doc_processing');
+    setCurrentScreen(workflowResumeScreen(session));
   };
 
   const handleLoadSavedWorkflow = async (workflowId: string, signal?: AbortSignal) => {
@@ -749,6 +755,7 @@ function WorkspaceApp({
 
       if (currentScreen === 'doc_summary') {
         const external = workflow.recovery?.external_summary;
+        const generationStopped = workflow.recovery?.failed_stage === 'generation';
         return (
           <ReviewProjectSummaryScreen
             key={`${activeTenant.id}:${workflow.project.id}:${workflow.document.id}:${workflow.workflowId ?? 'legacy'}:${workflow.processingRunId}:${external?.request_id}:${external?.job_id}:${external?.summary_id}:${external?.summary_revision}`}
@@ -761,7 +768,8 @@ function WorkspaceApp({
             expectedExternal={external}
             initialCheckpoint={workflow.recovery}
             initialReview={workflow.summaryReview}
-            onProceedToAnalyze={handleProceedToAnalyze}
+            onProceedToAnalyze={generationStopped ? undefined : handleProceedToAnalyze}
+            onViewWbsStatus={generationStopped ? () => setCurrentScreen('checkpoint') : undefined}
             onDiscard={handleBackToUpload}
           />
         );
@@ -770,7 +778,12 @@ function WorkspaceApp({
       if (currentScreen === 'checkpoint' && workflow.recovery) {
         return <WorkflowCheckpointScreen key={`${activeTenant.id}:${workflow.document.id}:${workflow.recovery.workflow_id}`}
           tenantId={activeTenant.id} state={workflow.recovery}
-          onResumed={handleWorkflowStarted} onBack={handleBackToProject}
+          onResumed={(session) => {
+            handleWorkflowStarted(session);
+            if (workflow.recovery?.failed_stage === 'generation' && session.recovery?.failed_stage === 'generation') {
+              setCurrentScreen('checkpoint');
+            }
+          }} onBack={handleBackToProject}
           onViewWbs={() => setCurrentScreen('results')} />;
       }
 
