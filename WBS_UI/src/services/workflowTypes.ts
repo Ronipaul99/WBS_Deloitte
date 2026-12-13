@@ -449,6 +449,40 @@ export interface UnmappedRequirement {
   sourceDoc: string;
   reason: string;
   evidence?: WbsSourceEvidence;
+  plannerReviewItemId?: string;
+}
+
+export interface WbsMappingDetails {
+  requirements: Array<UnmappedRequirement & { approvedNodeIds: string[]; blockedNodeIds: string[] }>;
+  plannerReview: number;
+  missingActionableDetails: number;
+  templateRows: number;
+  templateMatched: number;
+  templateApplicabilityReview: number;
+  discoveryIncomplete: boolean;
+}
+
+export interface WbsPlannerRequirement {
+  id: string;
+  title: string;
+  quote: string;
+  page?: number;
+  provider_item_id?: string;
+}
+
+export interface WbsMappingReview {
+  sourceDocument: string;
+  sourcePassages: number | null;
+  reviewedPassages: number | null;
+  unresolvedSources: Array<{ id: string; pages: number[]; reason: string }>;
+  plannerItems: Array<{
+    id: string;
+    title: string;
+    kind: string | null;
+    reason: string;
+    evidence?: WbsSourceEvidence;
+  }>;
+  templateItems: Array<{ code: string; reason: string; status: string }>;
 }
 
 export interface WbsResultPayload {
@@ -464,6 +498,8 @@ export interface WbsResultPayload {
   scopeCoverage: ScopeCoverageData;
   aiInsights: AiInsightItem[];
   unmappedRequirements: UnmappedRequirement[];
+  mappingDetails?: WbsMappingDetails;
+  plannerRequirements?: WbsPlannerRequirement[];
   wbsTree: WbsNode[];
   generatedExternally?: boolean;
   generationReview?: 'partial' | 'required';

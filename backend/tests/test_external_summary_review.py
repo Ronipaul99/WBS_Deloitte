@@ -85,11 +85,34 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
                 {"requirement_id": "R1", "description": "Plan the work"},
                 {"requirement_id": "R2", "description": "Record acceptance",
                  "evidence_ids": ["E1"]},
-                {"requirement_id": "F1", "description": "Background detail"},
+                {"requirement_id": "F1", "description": "Background detail",
+                 "evidence_ids": ["E1"]},
             ],
             "evidence": [{"evidence_id": "E1", "quote": "Plan the work", "pages": [2, 3]}],
-            "coverage": {"discovery_complete": False, "unmapped_requirement_ids": []},
-            "scope_model": {"actionable_fact_ids": ["R1", "R2"]},
+            "coverage": {
+                "discovery_complete": False, "unmapped_requirement_ids": [],
+                "total_source_passages": 10, "reviewed_source_passages": 8,
+                "unresolved_source_windows": [
+                    {"task_id": "W1", "source_ids": ["S3"], "reason": "Source recovery needed"},
+                    {"task_id": "W2", "source_ids": ["S3"]},
+                ],
+                "source_windows": {
+                    "W1": {"source_context": {"S3": {"pages": [3]}}},
+                    "W2": {"source_context": {"S3": {"pages": [4]}}},
+                },
+            },
+            "scope_model": {
+                "actionable_fact_ids": ["R1", "R2"],
+                "unapproved_actionable_fact_ids": ["R2"],
+                "recorded_non_activity_fact_ids": ["F1"],
+            },
+            "template_evaluation": {
+                "reference_rows": 2,
+                "template_dispositions": [
+                    {"code": "T1", "status": "MATCHED"},
+                    {"code": "T2", "status": "NOT_MAPPED_REQUIRES_APPLICABILITY_REVIEW"},
+                ],
+            },
             "unresolved_issues": ["Review the work plan."],
         },
     }
@@ -205,6 +228,9 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
         coverage["totalRequirements"], coverage["mappedCount"], coverage["gapCount"]
     ) == (2, 1, 1)
     assert [item["id"] for item in coverage["unmappedRequirements"]] == ["R2"]
+    assert coverage["overallScore"] == 50
+    assert coverage["mappingAudit"]["plannerReview"] == 1
+    assert coverage["mappingAudit"]["templateApplicabilityReview"] == 1
     assert get_state(client, workspace, created["workflow_id"])["wbs_version_id"] == version_id
     async with SessionLocal() as db:
         assert (await db.get(Job, provider_id)).result_payload == result
@@ -262,6 +288,77 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
     assert historical_reset.status_code == 200, historical_reset.text
     assert historical_reset.json()["tree"] == version["tree"]
     assert historical_reset.json()["scope_coverage"] == version["scope_coverage"]
+
+    # Deleting an approved step reopens its gap. A new link needs its own evidence review.
+    current = historical_reset.json()
+    tree = current["tree"]
+    tree[0]["children"].pop(0)
+    deleted = client.put(
+        version_path, json={"tree": tree, "expected_revision": current["revision"]},
+    )
+    assert deleted.status_code == 200, deleted.text
+    coverage = deleted.json()["scope_coverage"]
+    assert coverage["overallScore"] == 0
+    assert coverage["mappedCount"] == 0
+    assert {item["id"] for item in coverage["unmappedRequirements"]} == {"R1", "R2"}
+    tree = deleted.json()["tree"]
+    tree[0]["children"].append({
+        "id": "manual-R1", "code": "P.04", "name": "Review plan",
+        "parent": "P", "requirementIds": ["R1"], "sourceClassification": "rfp_and_wbs",
+    })
+    linked = client.put(version_path, json={
+        "tree": tree, "expected_revision": deleted.json()["revision"],
+        "scope_coverage": {"overallScore": 100, "mappedCount": 2},
+    })
+    assert linked.status_code == 200, linked.text
+    coverage = linked.json()["scope_coverage"]
+    assert coverage["overallScore"] == 0
+    assert coverage["mappedCount"] == 1
+    assert coverage["mappingAudit"]["pending"] == 1
+    assert linked.json()["tree"][0]["children"][-1]["sourceClassification"] == "needs_review"
+
+    review = client.get(f"{version_path}/mapping-review")
+    assert review.status_code == 200, review.text
+    details = review.json()
+    assert (details["reviewedPassages"], details["sourcePassages"]) == (8, 10)
+    assert details["unresolvedSources"] == [
+        {"id": "S3", "pages": [3, 4], "reason": "Source recovery needed"},
+    ]
+    assert [item["id"] for item in details["plannerItems"]] == ["F1"]
+    assert details["plannerItems"][0]["evidence"]["pages"] == [2, 3]
+    assert [item["code"] for item in details["templateItems"]] == ["T2"]
+
+    planner_id = str(uuid4())
+    current = linked.json()
+    tree = current["tree"]
+    tree[0]["children"].append({
+        "id": "planner-step", "code": "P.05", "name": "Furnish performance security",
+        "parent": "P", "requirementIds": [planner_id],
+    })
+    request = {
+        "tree": tree, "expected_revision": current["revision"],
+        "planner_requirements": [{
+            "id": planner_id, "title": "Furnish performance security",
+            "quote": "The selected bidder shall furnish performance security.",
+            "provider_item_id": "F1",
+        }],
+    }
+    saved = client.put(version_path, json=request)
+    assert saved.status_code == 200, saved.text
+    scoped = saved.json()["scope_coverage"]
+    assert (scoped["totalRequirements"], scoped["mappedCount"], scoped["overallScore"]) == (3, 2, 0)
+    assert scoped["requirementMappings"][-1]["plannerReviewItemId"] == "F1"
+    assert scoped["mappingAudit"]["pending"] == 2
+    assert saved.json()["tree"][0]["children"][-1]["sourceClassification"] == "needs_review"
+    assert client.get(version_path).json()["scope_coverage"] == scoped
+    request["expected_revision"] = saved.json()["revision"]
+    request["planner_requirements"][0]["id"] = str(uuid4())
+    assert client.put(version_path, json=request).status_code == 422
+    reset = client.post(
+        version_path + "/reset", json={"expected_revision": saved.json()["revision"]},
+    )
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["scope_coverage"] == version["scope_coverage"]
 
 
 @pytest.mark.parametrize("failure", ["unconfirmed", "unavailable", "failed", "invalid_result"])

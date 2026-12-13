@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
 import { Download, FileText, X } from 'lucide-react';
 import { getDocument, readDocumentFile } from '../services/documentsApi';
-import { evidenceOffsets, normalizeEvidence } from '../services/evidenceText';
+import { findEvidenceExcerpt } from '../services/evidenceText';
 import type { DocumentResponse } from '../services/workflowTypes';
 import './DocumentViewer.css';
 
 const PdfDocumentPane = lazy(() => import('./PdfDocumentPane'));
+const WordDocumentPane = lazy(() => import('./WordDocumentPane'));
 
 export interface DocumentEvidence {
   text: string;
@@ -76,14 +77,13 @@ export default function DocumentViewer({ tenantId, source, evidence, onClose }: 
   }, [preview, evidence]);
 
   let highlightedText;
+  let partialTextMatch = false;
   if (preview?.text !== undefined && evidence) {
-    const quote = normalizeEvidence(evidence.text);
-    const index = quote ? normalizeEvidence(preview.text).indexOf(quote) : -1;
-    if (index >= 0) {
-      const offsets = evidenceOffsets(preview.text);
-      const start = offsets[index].start;
-      const end = offsets[index + quote.length - 1].end;
-      highlightedText = <>{preview.text.slice(0, start)}<mark ref={selection}>{preview.text.slice(start, end)}</mark>{preview.text.slice(end)}</>;
+    const match = findEvidenceExcerpt(preview.text, evidence.text);
+    if (match) {
+      const { start, end, partial } = match;
+      partialTextMatch = partial;
+      highlightedText = <mark ref={selection}>{preview.text.slice(start, end)}</mark>;
     }
   }
 
@@ -108,15 +108,20 @@ export default function DocumentViewer({ tenantId, source, evidence, onClose }: 
           </div> : !preview ? <p className="document-viewer-message" role="status">Loading document…</p>
             : preview.file.type === 'application/pdf' ? <Suspense fallback={<p className="document-viewer-message" role="status">Opening PDF…</p>}>
               <PdfDocumentPane file={preview.file} evidence={evidence} />
+            </Suspense> : /\.docx$/i.test(preview.name) ? <Suspense fallback={<p className="document-viewer-message" role="status">Opening Word document…</p>}>
+              <WordDocumentPane file={preview.file} quote={evidence?.text} />
             </Suspense> : preview.text !== undefined ? <>
               {evidence && !highlightedText && <p className="document-viewer-notice" role="status">The cited text could not be matched in this file.</p>}
-              <pre className="document-viewer-text" tabIndex={0} aria-label="Document text">{highlightedText ?? preview.text}</pre>
+              {partialTextMatch && <p className="document-viewer-notice" role="status">Partial match. The matching excerpt is highlighted.</p>}
+              {(!evidence || highlightedText) &&
+                <pre className="document-viewer-text" tabIndex={0} aria-label="Document text">{evidence ? highlightedText : preview.text}</pre>}
             </> : <p className="document-viewer-message">Download the original to open this file format.</p>}
         </div>
         {evidence && <aside className="document-viewer-evidence" aria-label="Source evidence" tabIndex={0}>
           <h3>Source Evidence</h3>
-          {evidence.pages.length > 0 && <p>PDF {evidence.pages.length === 1 ? 'page' : 'pages'} {evidence.pages.join(', ')}</p>}
-          <blockquote>{evidence.text}</blockquote>
+          {evidence.pages.length > 0 && (preview?.file.type === 'application/pdf' || (!preview && /\.pdf$/i.test(source.file_name)))
+            && <p>PDF {evidence.pages.length === 1 ? 'page' : 'pages'} {evidence.pages.join(', ')}</p>}
+          {evidence.text && <blockquote>{evidence.text}</blockquote>}
         </aside>}
       </div>
     </div>

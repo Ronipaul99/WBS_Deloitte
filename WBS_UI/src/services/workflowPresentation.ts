@@ -14,6 +14,7 @@ import type {
   SummaryCitation,
   SummarySectionItem,
   TemplateResponse,
+  UnmappedRequirement,
   ValidationCheckItem,
   ValidationResponse,
   WbsNode,
@@ -400,6 +401,26 @@ function scopeCoverage(value: Record<string, unknown>): ScopeCoverageData {
   };
 }
 
+function presentRequirement(value: unknown, index: number, projectName: string): UnmappedRequirement {
+  const item = record(value);
+  const evidence = record(item.evidence);
+  return {
+    id: stringValue(item.id, `unmapped-${index + 1}`),
+    code: stringValue(item.code, `REQ-${index + 1}`),
+    title: stringValue(item.title, 'Unmapped requirement'),
+    sourceDoc: stringValue(item.sourceDoc, projectName),
+    reason: stringValue(item.reason, 'No matching WBS work package was found.'),
+    plannerReviewItemId: stringValue(item.plannerReviewItemId) || undefined,
+    evidence: typeof evidence.text === 'string' ? presentEvidence(evidence, {
+      text: evidence.text, document: projectName, section: 'Source excerpt',
+    }) : undefined,
+  };
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
 export function presentWbs(
   version: WbsVersionResponse,
   project: ProjectResponse,
@@ -413,7 +434,9 @@ export function presentWbs(
   const rawUnmapped = Array.isArray(version.scope_coverage.unmappedRequirements)
     ? version.scope_coverage.unmappedRequirements
     : [];
-  return {
+  const audit = record(version.scope_coverage.mappingAudit);
+  const requirements = version.scope_coverage.requirementMappings;
+  const result: WbsResultPayload = {
     versionId: version.id,
     revision: version.revision ?? 1,
     sourceDocumentId: version.source_document_id ?? undefined,
@@ -427,26 +450,94 @@ export function presentWbs(
     generatedExternally,
     generationReview: partial ? 'partial' : review.review_status === 'REQUIRES_HUMAN_REVIEW' ? 'required' : undefined,
     aiInsights: [],
-    unmappedRequirements: rawUnmapped.map((value, index) => {
-      const item = record(value);
-      const evidence = record(item.evidence);
-      return {
-        id: stringValue(item.id, `unmapped-${index + 1}`),
-        code: stringValue(item.code, `REQ-${index + 1}`),
-        title: stringValue(item.title, 'Unmapped requirement'),
-        sourceDoc: stringValue(item.sourceDoc, project.name),
-        reason: stringValue(item.reason, 'No matching WBS work package was found.'),
-        evidence: typeof evidence.text === 'string' ? presentEvidence(evidence, {
-          text: evidence.text, document: project.name, section: 'Source excerpt',
-        }) : undefined,
-      };
-    }),
+    unmappedRequirements: rawUnmapped.map((value, index) => presentRequirement(value, index, project.name)),
+    mappingDetails: Array.isArray(requirements) && review.mapping_version === 1 ? {
+      requirements: requirements.map((value, index) => ({
+        ...presentRequirement(value, index, project.name),
+        approvedNodeIds: strings(record(value).approvedNodeIds),
+        blockedNodeIds: strings(record(value).blockedNodeIds),
+      })),
+      plannerReview: numberValue(audit.plannerReview),
+      missingActionableDetails: numberValue(audit.missingActionableDetails),
+      templateRows: numberValue(audit.templateRows),
+      templateMatched: numberValue(audit.templateMatched),
+      templateApplicabilityReview: numberValue(audit.templateApplicabilityReview),
+      discoveryIncomplete: review.discovery_complete === false,
+    } : undefined,
     wbsTree: version.tree.map((node, index) => normalizeNode(node, `${index + 1}.0`, project.name, templateName ?? 'Generated baseline', generatedExternally)),
   };
+  return withWbsTree(result, result.wbsTree);
 }
 
 function flattenNodes(nodes: WbsNode[]): WbsNode[] {
   return nodes.flatMap((node) => [node, ...flattenNodes(node.children ?? [])]);
+}
+
+export function withWbsTree(data: WbsResultPayload, wbsTree: WbsNode[]): WbsResultPayload {
+  const details = data.mappingDetails;
+  if (!details) return { ...data, wbsTree };
+
+  const nodes = flattenNodes(wbsTree);
+  const links = new Map<string, string[]>();
+  for (const node of nodes) {
+    if (node.sourceClassification === 'ai_added' || node.isAiAdded) continue;
+    for (const id of node.requirementIds ?? []) {
+      const linked = links.get(id) ?? [];
+      linked.push(node.id);
+      links.set(id, linked);
+    }
+  }
+  const unmappedRequirements: UnmappedRequirement[] = [];
+  let approved = 0;
+  for (const item of details.requirements) {
+    const linked = (links.get(item.id) ?? []).filter(id => !item.blockedNodeIds.includes(id));
+    if (!linked.length) unmappedRequirements.push(item);
+    else if (linked.some(id => item.approvedNodeIds.includes(id))) approved += 1;
+  }
+  const total = details.requirements.length;
+  const mapped = total - unmappedRequirements.length;
+  const pending = mapped - approved;
+  const unresolved = nodes.filter(node => node.sourceClassification === 'needs_review').length;
+  const aiInsights: WbsResultPayload['aiInsights'] = [{
+    id: 'requirement-mapping',
+    type: 'RISK_WARNING',
+    impact: pending || details.discoveryIncomplete ? 'High' : 'Medium',
+    title: 'RFP mapping and evidence review',
+    description: `${mapped} of ${total} identified actionable requirements have WBS links. ${approved} have approved evidence, ${pending} have links awaiting approval, and ${unmappedRequirements.length} have no accepted WBS link. The Overall Score measures evidence-approved links among identified actionable requirements.`,
+  }];
+  if (unresolved || details.plannerReview || details.missingActionableDetails || details.discoveryIncomplete) {
+    aiInsights.push({
+      id: 'scope-review',
+      type: 'RISK_WARNING',
+      impact: 'High',
+      title: 'Scope still under review',
+      description: [
+        `${unresolved} WBS activities need source review.`,
+        `${details.plannerReview} recorded scope items need planner review before they can be counted as actionable requirements.`,
+        details.missingActionableDetails ? `${details.missingActionableDetails} actionable references are missing details in the provider result.` : '',
+        details.discoveryIncomplete ? 'RFP discovery is incomplete.' : '',
+      ].filter(Boolean).join(' '),
+    });
+  }
+  if (details.templateRows) {
+    aiInsights.push({
+      id: 'template-mapping',
+      type: 'RISK_WARNING',
+      impact: 'Medium',
+      title: 'Reference template mapping',
+      description: `${details.templateMatched} of ${details.templateRows} template rows have a confirmed match. ${details.templateApplicabilityReview} need an applicability review before they can be treated as project requirements.`,
+    });
+  }
+  return {
+    ...data, wbsTree, unmappedRequirements, aiInsights,
+    scopeCoverage: {
+      ...data.scopeCoverage,
+      overallScore: total ? Math.round(approved * 100 / total) : 0,
+      totalRequirements: total,
+      mappedCount: mapped,
+      gapCount: unmappedRequirements.length,
+    },
+  };
 }
 
 const CHECK_TITLES: Record<string, string> = {

@@ -72,19 +72,12 @@
   color: #344660;
 }
 
-.document-viewer-toolbar label { display: flex; align-items: center; gap: 6px; font-size: .86rem; }
-.document-viewer-toolbar input {
-  width: 5ch;
-  padding: 6px 4px;
-  border: 1px solid #cbd9ec;
-  border-radius: 5px;
-  background: #fff;
-  color: #16243b;
-  font: inherit;
-}
+.document-viewer-toolbar > span { padding: 5px 0; font-size: .86rem; font-variant-numeric: tabular-nums; }
 
 .document-viewer-jump { margin-left: 5px; }
 .document-viewer-scroll { flex: 1; min-height: 0; padding: 12px; overflow: auto; }
+.document-viewer-scroll-frame { position: relative; flex: 1; min-height: 0; }
+.document-viewer-continuous { position: absolute; inset: 0; padding: 0; }
 .document-viewer-paper {
   position: relative;
   margin: 0 auto;
@@ -116,6 +109,20 @@
 }
 
 .document-viewer-text mark { background: #ffe68b; color: inherit; }
+.document-viewer-word {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: clamp(16px, 5%, 48px);
+  background: #fff;
+  box-shadow: 0 2px 8px #25385730;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.document-viewer-word > :first-child { margin-top: 0; }
+.document-viewer-word img { max-width: 100%; height: auto; }
+.document-viewer-word table { width: 100%; border-collapse: collapse; }
+.document-viewer-word :is(td, th) { padding: 6px 8px; border: 1px solid #d6e0ed; vertical-align: top; }
+.document-viewer-word mark { background: #ffe68b; color: inherit; }
 .document-viewer-evidence { overflow: auto; padding: 20px; border-left: 1px solid #dce4ef; }
 .document-viewer-evidence h3 { margin: 0; font-size: .95rem; }
 .document-viewer-evidence p { margin: 7px 0 0; color: #435675; font-size: .82rem; }

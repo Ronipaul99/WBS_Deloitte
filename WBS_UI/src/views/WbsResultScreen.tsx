@@ -24,15 +24,17 @@ import {
 import { downloadExport, getExport, startExport } from '../services/exportsApi';
 import { pollResource } from '../services/polling';
 import { getLatestWbs, getWbsVersion, resetWbs, updateWbs } from '../services/wbsApi';
-import { presentWbs } from '../services/workflowPresentation';
+import { presentWbs, withWbsTree } from '../services/workflowPresentation';
 import { savedEvidencePages } from '../services/evidenceText';
 import DocumentViewer from '../components/DocumentViewer';
+import WbsMappingReview from './WbsMappingReview';
 import type {
   ExportFormat,
   ProjectResponse,
   TemplateResponse,
   UnmappedRequirement,
   WbsNode,
+  WbsPlannerRequirement,
   WbsResultPayload,
   WbsSourceClassification,
   WbsSourceEvidence,
@@ -52,6 +54,35 @@ const sourceLabels: Record<WbsSourceClassification | 'rfp_only', string> = {
 
 function SourceLabel({ classification }: { classification: keyof typeof sourceLabels }) {
   return <span className={`wbs-source-label wbs-source-${classification}`}>{sourceLabels[classification]}</span>;
+}
+
+const sourceKey = {
+  section: 'Section heading',
+  rfp_and_wbs: 'In RFP and WBS',
+  ai_added: 'AI-added WBS step without RFP support',
+  rfp_only: 'RFP requirement missing from WBS',
+  needs_review: 'RFP support needs review',
+} satisfies Record<keyof typeof sourceLabels | 'section', string>;
+
+function nodeSourceTone(node: WbsNode, classification?: WbsSourceClassification) {
+  if (classification) return ` wbs-source-${classification}`;
+  return node.type === 'Phase' || node.children?.length ? ' wbs-source-section' : '';
+}
+
+function SourceColorKey() {
+  return (
+    <aside className="wbs-color-key" aria-label="WBS color key">
+      <h2>WBS color key</h2>
+      <ul>
+        {Object.entries(sourceKey).map(([classification, meaning]) => (
+          <li key={classification} className={`wbs-source-${classification}`}>
+            <span className="wbs-color-key-dot" aria-hidden="true" />
+            {meaning}
+          </li>
+        ))}
+      </ul>
+    </aside>
+  );
 }
 
 interface WbsResultScreenProps {
@@ -149,20 +180,6 @@ function isDescendantRecursive(nodes: WbsNode[], potentialParentId: string, targ
     }
   }
   return false;
-}
-
-function reindexTreeRecursive(nodes: WbsNode[], parentCode: string = ''): WbsNode[] {
-  return nodes.map((node, idx) => {
-    const currentCode = parentCode ? `${parentCode}.${idx + 1}` : `${idx + 1}.0`;
-    const updatedNode: WbsNode = {
-      ...node,
-      code: currentCode,
-    };
-    if (updatedNode.children && updatedNode.children.length > 0) {
-      updatedNode.children = reindexTreeRecursive(updatedNode.children, currentCode.replace(/\.0$/, ''));
-    }
-    return updatedNode;
-  });
 }
 
 function recodeBranch(branch: WbsNode, tree: WbsNode[], parent: WbsNode | null): WbsNode {
@@ -362,7 +379,17 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
   const [nodePendingDelete, setNodePendingDelete] = useState<WbsNode | null>(null);
   const [viewerEvidence, setViewerEvidence] = useState<WbsSourceEvidence | null>(null);
   const [mappingReq, setMappingReq] = useState<UnmappedRequirement | null>(null);
+  const [plannerRequirement, setPlannerRequirement] = useState<WbsPlannerRequirement | null>(null);
   const [targetParentId, setTargetParentId] = useState<string>('');
+  const selectedRowRef = useRef<HTMLDivElement>(null);
+  const goToSelectedRow = useRef(false);
+
+  useEffect(() => {
+    if (goToSelectedRow.current && activeTab === 'structure' && selectedRowRef.current) {
+      selectedRowRef.current.scrollIntoView({ block: 'nearest' });
+      goToSelectedRow.current = false;
+    }
+  }, [activeTab, expandedNodes, selectedNodeId]);
 
   useEffect(() => {
     let isMounted = true;
@@ -570,10 +597,9 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
     if (!data || !nodePendingDelete || isSaving) return;
     setActionError(null);
     const filteredTree = removeNodeRecursive(data.wbsTree, nodePendingDelete.id);
-    const reindexedTree = reindexTreeRecursive(filteredTree);
-    setData({ ...data, wbsTree: reindexedTree });
-    if (selectedNodeId && !findNodeRecursive(reindexedTree, selectedNodeId)) {
-      setSelectedNodeId(reindexedTree[0]?.id ?? null);
+    setData(withWbsTree(data, filteredTree));
+    if (selectedNodeId && !findNodeRecursive(filteredTree, selectedNodeId)) {
+      setSelectedNodeId(filteredTree[0]?.id ?? null);
     }
     setNodePendingDelete(null);
   };
@@ -614,29 +640,105 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
     setDropTarget(null);
   };
 
+  const closeMapping = () => {
+    setMappingReq(null);
+    setPlannerRequirement(null);
+    setTargetParentId('');
+  };
+
+  const openPlannerRequirement = (title = '', evidence?: WbsSourceEvidence, providerItemId?: string) => {
+    setPlannerRequirement({
+      id: crypto.randomUUID(),
+      title: title.slice(0, 300),
+      quote: (evidence?.text ?? '').slice(0, 2000),
+      page: evidence?.pages?.length === 1 ? evidence.pages[0] : undefined,
+      provider_item_id: providerItemId,
+    });
+    setTargetParentId(data?.wbsTree[0]?.id ?? 'Root');
+  };
+
+  const openReviewStep = (node: WbsNode) => {
+    if (!data) return;
+    const parents: Record<string, boolean> = {};
+    let parent = findNodeRecursive(data.wbsTree, node.parent);
+    while (parent && !parents[parent.id]) {
+      parents[parent.id] = true;
+      parent = findNodeRecursive(data.wbsTree, parent.parent);
+    }
+    goToSelectedRow.current = true;
+    setExpandedNodes(current => ({ ...current, ...parents }));
+    setSelectedNodeId(node.id);
+    setActiveTab('structure');
+  };
+
+  const unlinkReviewStep = (node: WbsNode, id: string) => {
+    if (!data || !canUpdateWbs || isSaving) return;
+    const links = node.requirementIds?.filter(key => key !== id) ?? [];
+    const tree = updateNodeRecursive(data.wbsTree, {
+      ...node, requirementIds: links,
+      sourceClassification: !links.length && node.sourceClassification === 'rfp_and_wbs'
+        ? 'needs_review' : node.sourceClassification,
+    });
+    setData(withWbsTree(data, tree));
+    setEditStatus('Requirement link removed.');
+  };
+
   const handleMapRequirementToNode = () => {
-    if (!data || !mappingReq || !targetParentId || isSaving) return;
+    if (!data || !targetParentId || isSaving) return;
+    const manual = plannerRequirement && {
+      ...plannerRequirement, title: plannerRequirement.title.trim(), quote: plannerRequirement.quote.trim(),
+    };
+    if (manual && (!manual.title || manual.quote.length < 12)) return;
+    const filename = data.mappingDetails?.requirements[0]?.sourceDoc ?? data.projectName;
+    const requirement = mappingReq ?? (manual && {
+      id: manual.id, code: manual.id, title: manual.title, sourceDoc: filename,
+      reason: 'Planner-added requirement awaiting source review.',
+      plannerReviewItemId: manual.provider_item_id,
+      evidence: {
+        text: manual.quote, document: filename,
+        section: manual.page ? `PDF page ${manual.page}` : 'Source excerpt',
+        pages: manual.page ? [manual.page] : [],
+      },
+    });
+    if (!requirement) return;
     setActionError(null);
 
     const newPackage: WbsNode = {
       id: `wbs_${crypto.randomUUID()}`,
       code: '0.0',
-      name: mappingReq.title,
+      name: requirement.title,
       type: targetParentId === 'Root' ? 'Phase' : 'Work Package',
       parent: targetParentId,
-      source: mappingReq.sourceDoc,
+      source: requirement.sourceDoc,
       template: data.templateName || 'Aligned with Standard Template',
-      confidence: 90,
-      sourceClassification: 'rfp_and_wbs',
-      requirementIds: [mappingReq.id],
-      description: `Integrated deliverable mapped from: ${mappingReq.reason}`,
-      evidence: mappingReq.evidence,
+      confidence: 0,
+      sourceClassification: data.mappingDetails ? 'needs_review' : 'rfp_and_wbs',
+      requirementIds: [requirement.id],
+      description: manual ? manual.title : `Integrated deliverable mapped from: ${requirement.reason}`,
+      evidence: requirement.evidence,
       children: [],
     };
 
-    const inserted = insertNodeRecursive(data.wbsTree, targetParentId, newPackage);
-    const reindexed = reindexTreeRecursive(inserted);
-    const updatedUnmapped = data.unmappedRequirements.filter((r) => r.id !== mappingReq.id);
+    const parent = findNodeRecursive(data.wbsTree, targetParentId);
+    const mappedPackage = recodeBranch(newPackage, data.wbsTree, parent);
+    const inserted = insertNodeRecursive(data.wbsTree, targetParentId, mappedPackage);
+    if (data.mappingDetails) {
+      const draft = manual ? {
+        ...data,
+        plannerRequirements: [...(data.plannerRequirements ?? []), manual],
+        mappingDetails: {
+          ...data.mappingDetails,
+          requirements: [...data.mappingDetails.requirements, {
+            ...requirement, approvedNodeIds: [], blockedNodeIds: [],
+          }],
+        },
+      } : data;
+      setData(withWbsTree(draft, inserted));
+      setExpandedNodes((prev) => ({ ...prev, [targetParentId]: true }));
+      closeMapping();
+      return;
+    }
+    const updatedUnmapped = data.unmappedRequirements.filter((r) => r.id !== requirement.id);
 
     const totalReqs = data.scopeCoverage?.totalRequirements ?? 0;
     const currentMapped = data.scopeCoverage?.mappedCount ?? 0;
@@ -657,14 +759,13 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
 
     setData({
       ...data,
-      wbsTree: reindexed,
+      wbsTree: inserted,
       unmappedRequirements: updatedUnmapped,
       scopeCoverage: updatedCoverage,
     });
 
     setExpandedNodes((prev) => ({ ...prev, [targetParentId]: true }));
-    setMappingReq(null);
-    setTargetParentId('');
+    closeMapping();
   };
 
   const persistDraft = async (reset = false) => {
@@ -675,12 +776,12 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
     setActionError(null);
     setEditStatus('');
     try {
-      const changedCoverage = data.scopeCoverage !== savedData?.scopeCoverage
+      const changedCoverage = !data.mappingDetails && data.scopeCoverage !== savedData?.scopeCoverage
         ? { ...data.scopeCoverage, unmappedRequirements: data.unmappedRequirements } : undefined;
       const version = reset
         ? await resetWbs(tenantId, data.versionId, data.revision, controller.signal)
         : await updateWbs(tenantId, data.versionId, data.wbsTree, changedCoverage,
-          controller.signal, data.revision);
+          controller.signal, data.revision, data.plannerRequirements);
       if (controller.signal.aborted) return;
       const saved = presentWbs(version, project, template);
       setData(saved);
@@ -720,8 +821,9 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
       return (
         <div key={node.id} className="wbs-tree-row-wrapper">
           <div
+            ref={isSelected ? selectedRowRef : undefined}
             onClick={() => setSelectedNodeId(node.id)}
-            className={`wbs-tree-row ${isSelected ? 'wbs-tree-row-selected' : 'wbs-tree-row-unselected'}${classification ? ` wbs-source-step wbs-source-${classification}` : ''}${highlight}${draggedId === node.id ? ' wbs-tree-row-dragging' : ''}`}
+            className={`wbs-tree-row${nodeSourceTone(node, classification)}${isSelected ? ' wbs-tree-row-selected' : ''}${highlight}${draggedId === node.id ? ' wbs-tree-row-dragging' : ''}`}
             style={{ paddingLeft: `${depth * 18 + 12}px` }}
             onDragOver={(event) => {
               if (!validDrop) return;
@@ -772,11 +874,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
                 {node.code}
               </span>
 
-              <span
-                className={`wbs-tree-node-name ${
-                  isSelected ? 'wbs-tree-node-name-selected' : 'wbs-tree-node-name-unselected'
-                }`}
-              >
+              <span className="wbs-tree-node-name">
                 {node.name}
               </span>
             </div>
@@ -875,85 +973,86 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
           </div>
         </div>
 
-        {/* Action Buttons */}
-        <div className="wbs-header-actions">
-          {canUpdateWbs && <>
-            <button type="button" className="wbs-btn-validate" disabled={!dirty || isSaving || isStartingAction || isExporting}
-              onClick={() => void persistDraft()}>
-              <Save size={15} aria-hidden="true" /> Save changes
-            </button>
-            <button type="button" className="wbs-btn-regenerate" disabled={isSaving || isStartingAction || isExporting}
-              onClick={() => setResetOpen(true)}>Reset to generated WBS</button>
-          </>}
-          {onRegenerate && canGenerateWbs && (
-            <button
-              type="button"
-              disabled={dirty || isSaving || isExporting || isStartingAction}
-              onClick={() => void runWorkflowAction(onRegenerate)}
-              className="wbs-btn-regenerate"
-            >
-              <RotateCcw size={13} />
-              <span>Regenerate</span>
-            </button>
+        <SourceColorKey />
+      </div>
+
+      <div className="wbs-header-actions">
+        {canUpdateWbs && <>
+          <button type="button" className="wbs-btn-validate" disabled={!dirty || isSaving || isStartingAction || isExporting}
+            onClick={() => void persistDraft()}>
+            <Save size={15} aria-hidden="true" /> Save changes
+          </button>
+          <button type="button" className="wbs-btn-regenerate" disabled={isSaving || isStartingAction || isExporting}
+            onClick={() => setResetOpen(true)}>Reset to generated WBS</button>
+        </>}
+        {onRegenerate && canGenerateWbs && (
+          <button
+            type="button"
+            disabled={dirty || isSaving || isExporting || isStartingAction}
+            onClick={() => void runWorkflowAction(onRegenerate)}
+            className="wbs-btn-regenerate"
+          >
+            <RotateCcw size={13} />
+            <span>Regenerate</span>
+          </button>
+        )}
+
+        {handleValidate && canRunValidation && (
+          <button
+            type="button"
+            disabled={dirty || isSaving || isExporting || isStartingAction}
+            onClick={() => void runWorkflowAction(handleValidate)}
+            className="wbs-btn-validate"
+          >
+            <CheckSquare size={13} color="#FFFFFF" />
+            <span>Validate & Proceed</span>
+          </button>
+        )}
+
+        {/* Export Dropdown */}
+        {canCreateExport && <div className="wbs-export-dropdown-wrapper" ref={exportMenuRef}>
+          <button
+            type="button"
+            disabled={dirty || isSaving || isExporting || isStartingAction}
+            onClick={() => setShowExportMenu(!showExportMenu)}
+            className="wbs-btn-export"
+          >
+            <Download size={13} />
+            <span>Export</span>
+            <ChevronDown size={12} />
+          </button>
+
+          {showExportMenu && (
+            <div className="wbs-export-menu">
+              <button
+                type="button"
+                onClick={() => void handleExport('csv')}
+                className="wbs-export-item"
+              >
+                <FileSpreadsheet size={15} color="#16A34A" />
+                <span>Export as Excel (.csv)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleExport('json')}
+                className="wbs-export-item"
+              >
+                <FileCode size={15} color="#1A73E8" />
+                <span>Export as JSON</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleExport('p6_xml')}
+                className="wbs-export-item wbs-export-item-divider"
+              >
+                <Share2 size={15} color="#059669" />
+                <span>Export as Primavera P6 (XML)</span>
+              </button>
+            </div>
           )}
-
-          {handleValidate && canRunValidation && (
-            <button
-              type="button"
-              disabled={dirty || isSaving || isExporting || isStartingAction}
-              onClick={() => void runWorkflowAction(handleValidate)}
-              className="wbs-btn-validate"
-            >
-              <CheckSquare size={13} color="#FFFFFF" />
-              <span>Validate & Proceed</span>
-            </button>
-          )}
-
-          {/* Export Dropdown */}
-          {canCreateExport && <div className="wbs-export-dropdown-wrapper" ref={exportMenuRef}>
-            <button
-              type="button"
-              disabled={dirty || isSaving || isExporting || isStartingAction}
-              onClick={() => setShowExportMenu(!showExportMenu)}
-              className="wbs-btn-export"
-            >
-              <Download size={13} />
-              <span>Export</span>
-              <ChevronDown size={12} />
-            </button>
-
-            {showExportMenu && (
-              <div className="wbs-export-menu">
-                <button
-                  type="button"
-                  onClick={() => void handleExport('csv')}
-                  className="wbs-export-item"
-                >
-                  <FileSpreadsheet size={15} color="#16A34A" />
-                  <span>Export as Excel (.csv)</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void handleExport('json')}
-                  className="wbs-export-item"
-                >
-                  <FileCode size={15} color="#1A73E8" />
-                  <span>Export as JSON</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void handleExport('p6_xml')}
-                  className="wbs-export-item wbs-export-item-divider"
-                >
-                  <Share2 size={15} color="#059669" />
-                  <span>Export as Primavera P6 (XML)</span>
-                </button>
-              </div>
-            )}
-          </div>}
-        </div>
+        </div>}
       </div>
       {(dirty || editStatus || isSaving) && <p className="wbs-edit-status" role="status">
         {isSaving ? 'Saving the WBS…' : [editStatus, dirty ? 'Unsaved changes' : ''].filter(Boolean).join(' · ')}
@@ -1015,7 +1114,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
                   </button>
                 </div>
                 <ul>{data.unmappedRequirements.slice(0, 3).map((requirement) =>
-                  <li key={requirement.id} className="wbs-source-step wbs-source-rfp_only"><s>{requirement.title}</s></li>)}</ul>
+                  <li key={requirement.id} className="wbs-source-rfp_only"><s>{requirement.title}</s></li>)}</ul>
               </section>}
             </div>
           </div>
@@ -1023,7 +1122,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
           {/* Node Inspector */}
           {selectedNode ? (
             <div className="wbs-inspector-card">
-              <div className={`wbs-inspector-header${selectedClassification ? ` wbs-source-step wbs-source-${selectedClassification}` : ''}`}>
+              <div className={`wbs-inspector-header${nodeSourceTone(selectedNode, selectedClassification)}`}>
                 <h2 className="wbs-inspector-title">
                   {selectedNode.code} {selectedNode.name}
                 </h2>
@@ -1218,6 +1317,15 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
               </div>
             </div>
           ))}
+          {data.mappingDetails && <WbsMappingReview
+            key={data.versionId}
+            tenantId={tenantId}
+            draft={data}
+            onOpenStep={openReviewStep}
+            onOpenEvidence={data.sourceDocumentId && can(PERMISSIONS.DOCUMENT_READ) ? setViewerEvidence : undefined}
+            onAddRequirement={canUpdateWbs && data.sourceDocumentId && !isSaving ? openPlannerRequirement : undefined}
+            onUnlink={canUpdateWbs && !isSaving ? unlinkReviewStep : undefined}
+          />}
         </div>
       )}
 
@@ -1230,7 +1338,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
 
           <div className="wbs-unmapped-list">
             {data.unmappedRequirements?.map((req) => (
-              <div key={req.id} className="wbs-unmapped-item wbs-source-step wbs-source-rfp_only">
+              <div key={req.id} className="wbs-unmapped-item wbs-source-rfp_only">
                 <div>
                   <span className="wbs-unmapped-code">
                     {req.code}
@@ -1399,16 +1507,37 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
           onClose={() => setViewerEvidence(null)} />}
 
       <AccessibleModal
-        title="Map Requirement to WBS"
-        isOpen={Boolean(mappingReq)}
-        onClose={() => !isSaving && setMappingReq(null)}
+        title={plannerRequirement ? 'Add sourced requirement' : 'Map Requirement to WBS'}
+        isOpen={Boolean(mappingReq || plannerRequirement)}
+        onClose={() => !isSaving && closeMapping()}
       >
-        {mappingReq && (
+        {(mappingReq || plannerRequirement) && (
           <>
             <div className="wbs-modal-form-stack">
-              <div className="wbs-modal-req-pill">
+              {mappingReq && <div className="wbs-modal-req-pill">
                 <strong>{mappingReq.code}:</strong> {mappingReq.title}
-              </div>
+              </div>}
+              {plannerRequirement && <>
+                <label className="wbs-form-label">
+                  Requirement title
+                  <input className="wbs-form-input" maxLength={300} value={plannerRequirement.title}
+                    onChange={event => setPlannerRequirement({ ...plannerRequirement, title: event.target.value })} />
+                </label>
+                <label className="wbs-form-label">
+                  Source quote
+                  <textarea className="wbs-form-textarea" rows={4} maxLength={2000}
+                    value={plannerRequirement.quote}
+                    onChange={event => setPlannerRequirement({ ...plannerRequirement, quote: event.target.value })} />
+                </label>
+                <label className="wbs-form-label">
+                  PDF viewer page number
+                  <input className="wbs-form-input" type="number" min={1} step={1}
+                    value={plannerRequirement.page ?? ''}
+                    onChange={event => setPlannerRequirement({
+                      ...plannerRequirement, page: event.target.value ? event.target.valueAsNumber : undefined,
+                    })} />
+                </label>
+              </>}
               <div>
                 <label htmlFor="map-target-parent" className="wbs-form-label">Assign Under Parent Node</label>
                 <select
@@ -1424,8 +1553,11 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
               </div>
             </div>
             <div className="wbs-modal-footer">
-              <button type="button" disabled={isSaving} onClick={() => setMappingReq(null)} className="wbs-modal-cancel-btn">Cancel</button>
-              <button type="button" disabled={isSaving} onClick={handleMapRequirementToNode} className="wbs-modal-submit-btn">
+              <button type="button" disabled={isSaving} onClick={closeMapping} className="wbs-modal-cancel-btn">Cancel</button>
+              <button type="button" disabled={isSaving || !targetParentId || Boolean(plannerRequirement && (
+                !plannerRequirement.title.trim() || plannerRequirement.quote.trim().length < 12 ||
+                (plannerRequirement.page != null && (!Number.isInteger(plannerRequirement.page) || plannerRequirement.page < 1))
+              ))} onClick={handleMapRequirementToNode} className="wbs-modal-submit-btn">
                 {isSaving ? 'Assigning...' : 'Assign Deliverable'}
               </button>
             </div>

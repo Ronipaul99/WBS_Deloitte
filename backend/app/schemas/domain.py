@@ -178,10 +178,19 @@ class GenerationCreate(BaseModel):
     expected_summary_revision: int | None = Field(default=None, ge=1)
 
 
+class WbsPlannerRequirement(BaseModel):
+    id: UUID
+    title: str = Field(min_length=1, max_length=300)
+    quote: str = Field(min_length=12, max_length=2000)
+    page: int | None = Field(default=None, ge=1)
+    provider_item_id: str | None = Field(default=None, max_length=200)
+
+
 class WbsVersionUpdate(BaseModel):
     tree: list[dict[str, Any]]
     scope_coverage: dict[str, Any] | None = None
     expected_revision: int | None = Field(default=None, ge=1)
+    planner_requirements: list[WbsPlannerRequirement] = Field(default_factory=list, max_length=25)
 
 
 class WbsVersionReset(BaseModel):

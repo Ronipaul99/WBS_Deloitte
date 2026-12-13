@@ -12,9 +12,10 @@ from app.core.permissions import Permission
 from app.db.session import get_db, set_local_tenant_context
 from app.models.document_workflows import DocumentWorkflow
 from app.models.domain import ValidationRun
-from app.schemas.domain import ValidationResponse
+from app.schemas.domain import ValidationResponse, WbsVersionResponse
 from app.services.dispatcher import dispatch_validation
 from app.services.document_workflow_dispatch import enqueue_dispatch, publish_dispatch
+from app.services.external_wbs import restore_source_classification
 
 router = APIRouter(
     prefix="/tenants/{tenant_id}", tags=["validation"], responses=TENANT_AUTH_RESPONSES
@@ -57,11 +58,13 @@ async def create_validation(
         if version.workflow_id:
             await set_local_tenant_context(db, context.tenant.id)
             workflow = await db.get(DocumentWorkflow, version.workflow_id)
+    draft = WbsVersionResponse.model_validate(version)
+    await restore_source_classification(db, version, draft)
     validation = ValidationRun(
         tenant_id=context.tenant.id,
         wbs_version_id=version_id,
         wbs_revision=version.revision,
-        wbs_snapshot={"tree": version.tree, "scope_coverage": version.scope_coverage},
+        wbs_snapshot={"tree": draft.tree, "scope_coverage": draft.scope_coverage},
     )
     db.add(validation)
     outbox_id = None

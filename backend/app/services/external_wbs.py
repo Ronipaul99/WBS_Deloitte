@@ -20,7 +20,7 @@ from app.services import external_wbs_transport as transport
 from app.services.document_content import utc
 from app.services.document_workflow_resume import load_workflow
 from app.services.external_summary_import import byte_size
-from app.services.external_wbs_result import WbsResult
+from app.services.external_wbs_result import WbsResult, iter_nodes, mapping_coverage
 
 BACKEND = "external_wbs"
 SUBMISSION_UNKNOWN = "WBS_SUBMISSION_UNKNOWN"
@@ -333,10 +333,8 @@ async def import_result(db: AsyncSession, job: Job, settings: Settings) -> JobRe
     return local_status(job)
 
 
-async def original_external_draft(
-    db: AsyncSession, version: WbsVersion
-) -> tuple[list, dict] | None:
-    """Recover a historical draft from its exact provider job and processing run."""
+async def original_external_result(db: AsyncSession, version: WbsVersion) -> WbsResult | None:
+    """Read the exact provider job bound to this version, document and processing run."""
     if not version.workflow_id or not version.generation_job_id:
         return
     workflow = await db.get(DocumentWorkflow, version.workflow_id)
@@ -363,54 +361,71 @@ async def original_external_draft(
         )
         if not payload:
             return
-        return WbsResult.model_validate(payload).draft(
-            document_id=workflow.document_id, project_id=workflow.project_id,
-            run_id=workflow.processing_run_id,
-        )
+        result = WbsResult.model_validate(payload)
+        data = result.data
+        if (data.document_id, data.project_id, data.processing_run_id) == (
+            workflow.document_id, workflow.project_id, workflow.processing_run_id,
+        ):
+            return result
     except ValueError:
         return
+
+
+async def original_external_draft(
+    db: AsyncSession, version: WbsVersion
+) -> tuple[list, dict] | None:
+    result = await original_external_result(db, version)
+    if result is not None:
+        data = result.data
+        try:
+            return result.draft(
+                document_id=data.document_id, project_id=data.project_id,
+                run_id=data.processing_run_id,
+            )
+        except ValueError:
+            return
 
 
 async def restore_source_classification(
     db: AsyncSession, version: WbsVersion, response: WbsVersionResponse
 ) -> None:
     # Older imports discarded the provider metadata. Restore it without changing the saved tree.
-    review = version.scope_coverage.get("external_wbs_review")
-    if not isinstance(review, dict) or review.get("source_classification_version"):
+    review = response.scope_coverage.get("external_wbs_review")
+    if not isinstance(review, dict):
         return
-    if version.generated_snapshot:
-        original = version.generated_snapshot["tree"]
-        coverage = deepcopy(version.generated_snapshot["scope_coverage"])
+    if review.get("mapping_version") and review.get("source_classification_version"):
+        response.scope_coverage = mapping_coverage(response.tree, response.scope_coverage)
+        return
+    saved = version.generated_snapshot or {}
+    if "requirementMappings" in saved.get("scope_coverage", {}):
+        original = saved["tree"]
+        coverage = saved["scope_coverage"]
     else:
         snapshot = await original_external_draft(db, version)
         if snapshot is None:
             return
         original, coverage = snapshot
 
-    def nodes(tree: list[dict]):
-        for node in tree:
-            yield node
-            yield from nodes(node.get("children") or [])
-
-    source_nodes = {node["id"]: node for node in nodes(original)}
+    source_nodes = {node["id"]: node for node in iter_nodes(original)}
+    requirements = {item["id"] for item in coverage["requirementMappings"]}
     tree = deepcopy(response.tree)
-    for node in nodes(tree):
+    for node in iter_nodes(tree):
         source = source_nodes.get(node.get("id"))
         if source is not None:
-            for key in ("sourceClassification", "requirementIds", "isAiAdded"):
+            for key in ("sourceClassification", "isAiAdded"):
+                node.pop(key, None)
                 if key in source:
-                    node.setdefault(key, source[key])
+                    node[key] = source[key]
+            if "requirementIds" in source:
+                node.setdefault("requirementIds", source["requirementIds"])
+            saved_evidence = node.get("evidence")
+            source_evidence = source.get("evidence", {})
+            if (
+                isinstance(saved_evidence, dict)
+                and saved_evidence.get("text") == source_evidence.get("text")
+            ):
+                saved_evidence.setdefault("pages", source_evidence.get("pages", []))
+        elif node.get("requirementIds") and requirements.intersection(node["requirementIds"]):
+            node["sourceClassification"] = "needs_review"
     response.tree = tree
-
-    if version.revision > 1:
-        saved = version.scope_coverage.get("unmappedRequirements", [])
-        remaining_ids = {item.get("id") for item in saved if isinstance(item, dict)}
-        remaining = [
-            item for item in coverage["unmappedRequirements"] if item["id"] in remaining_ids
-        ]
-        coverage["unmappedRequirements"] = remaining
-        total = coverage["totalRequirements"]
-        coverage["mappedCount"] = total - len(remaining)
-        coverage["gapCount"] = len(remaining)
-        coverage["overallScore"] = round(coverage["mappedCount"] / total * 100) if total else 0
-    response.scope_coverage = {**response.scope_coverage, **coverage}
+    response.scope_coverage = mapping_coverage(tree, {**response.scope_coverage, **coverage})

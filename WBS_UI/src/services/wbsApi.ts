@@ -1,5 +1,7 @@
 import { apiRequest } from './apiClient';
-import type { ScopeCoverageData, WbsNode, WbsVersionResponse } from './workflowTypes';
+import type {
+  ScopeCoverageData, WbsMappingReview, WbsNode, WbsPlannerRequirement, WbsVersionResponse,
+} from './workflowTypes';
 
 export function getLatestWbs(
   tenantId: string,
@@ -32,6 +34,7 @@ export function updateWbs(
   scopeCoverage?: ScopeCoverageData,
   signal?: AbortSignal,
   expectedRevision?: number,
+  plannerRequirements?: WbsPlannerRequirement[],
 ): Promise<WbsVersionResponse> {
   return apiRequest(`/tenants/${tenantId}/wbs/${versionId}`, {
     method: 'PUT',
@@ -39,9 +42,14 @@ export function updateWbs(
       tree,
       ...(scopeCoverage ? { scope_coverage: scopeCoverage } : {}),
       ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+      ...(plannerRequirements?.length ? { planner_requirements: plannerRequirements } : {}),
     }),
     signal,
   });
+}
+
+export function getWbsMappingReview(tenantId: string, versionId: string, signal: AbortSignal) {
+  return apiRequest<WbsMappingReview>(`/tenants/${tenantId}/wbs/${versionId}/mapping-review`, { signal });
 }
 
 export function resetWbs(

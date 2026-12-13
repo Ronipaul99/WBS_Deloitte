@@ -9,6 +9,9 @@ async function setup(page: Page) {
   await page.route(`**/document-workflows/documents/${ids.document}`, (route) => route.fulfill({
     json: [context.state],
   }));
+  await page.route(`**/tenants/${ids.tenant}/documents/${ids.document}`, (route) => route.fulfill({
+    json: context.state.document,
+  }));
   await page.route(`**/documents/${ids.document}/file`, (route) => route.fulfill({
     contentType: 'text/plain', body: 'Synthetic original document',
   }));
@@ -52,9 +55,13 @@ test('document dialog views the original and explicitly opens its current workfl
   const dialog = page.getByRole('dialog', { name: 'Your document', exact: true });
   await expect(dialog.getByText('Summary ready for review', { exact: true })).toBeVisible();
   expect(calls.reads).toBe(0);
-  await dialog.getByRole('button', { name: 'View document', exact: true }).click();
-  await expect(page.frameLocator('iframe[title="Preview of original-scope.csv"]').locator('body')).toContainText('Synthetic original document');
+  const viewDocument = dialog.getByRole('button', { name: 'View document', exact: true });
+  await viewDocument.click();
+  const viewer = page.getByRole('dialog', { name: 'original-scope.csv', exact: true });
+  await expect(viewer.getByLabel('Document text')).toContainText('Synthetic original document');
   await page.screenshot({ path: testInfo.outputPath('document-dialog-desktop.png') });
+  await page.keyboard.press('Escape');
+  await expect(viewDocument).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(documentButton).toBeFocused();
   await documentButton.click();

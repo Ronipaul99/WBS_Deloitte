@@ -1,32 +1,39 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
 import {
   AnnotationMode, GlobalWorkerOptions, TextLayer, getDocument,
   type PDFDocumentProxy, type RenderTask,
 } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?worker&url';
 import 'pdfjs-dist/web/pdf_viewer.css';
-import { evidenceOffsets, normalizeEvidence } from '../services/evidenceText';
+import {
+  comparePartialEvidence, evidenceOffsets, findPartialEvidence, normalizeEvidence, preparePartialEvidence,
+  type EvidenceRange, type PartialEvidenceMatch,
+} from '../services/evidenceText';
 import type { DocumentEvidence } from './DocumentViewer';
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 
-interface MatchRange { start: number; end: number }
-type Matches = Map<number, MatchRange>;
+interface LocatedEvidence {
+  matches: Map<number, EvidenceRange>;
+  partial: boolean;
+}
 
 async function locateEvidence(
   pdf: PDFDocumentProxy, evidence: DocumentEvidence, signal: AbortSignal,
-): Promise<Matches> {
+): Promise<LocatedEvidence> {
   const needle = normalizeEvidence(evidence.text);
-  const matches: Matches = new Map();
-  if (!needle) return matches;
+  const matches = new Map<number, EvidenceRange>();
+  const exact = { matches, partial: false };
+  if (!needle) return exact;
+  const partialQuote = preparePartialEvidence(evidence.text);
+  let bestPartial: (PartialEvidenceMatch & { page: number }) | undefined;
   const cited = [...new Set(evidence.pages.filter((page) => page >= 1 && page <= pdf.numPages))].sort((a, b) => a - b);
   const pages = cited.length ? cited : Array.from({ length: pdf.numPages }, (_, index) => index + 1);
   let tail = '';
   let recent: Array<{ page: number; start: number; end: number; offset: number }> = [];
   let previousPage = 0;
   for (const pageNumber of pages) {
-    if (signal.aborted) return matches;
+    if (signal.aborted) return exact;
     const page = await pdf.getPage(pageNumber);
     const content = await page.getTextContent();
     if (previousPage !== pageNumber - 1) {
@@ -34,7 +41,8 @@ async function locateEvidence(
       recent = [];
     }
     previousPage = pageNumber;
-    const pageText = normalizeEvidence(content.items.map((item) => 'str' in item ? item.str : '').join(''));
+    const pageSource = content.items.map((item) => 'str' in item ? item.str + (item.hasEOL ? '\n' : '') : '').join('');
+    const pageText = normalizeEvidence(pageSource);
     const combined = tail + pageText;
     recent.push({ page: pageNumber, start: tail.length, end: combined.length, offset: 0 });
     const start = combined.indexOf(needle);
@@ -48,7 +56,13 @@ async function locateEvidence(
           end: last - piece.start + piece.offset,
         });
       }
-      return matches;
+      return exact;
+    }
+    const candidate = findPartialEvidence(pageSource, partialQuote);
+    if (candidate) {
+      const comparison = bestPartial ? comparePartialEvidence(candidate, bestPartial) : 1;
+      if (comparison > 0) bestPartial = { ...candidate, page: pageNumber };
+      else if (comparison === 0 && bestPartial) bestPartial.ambiguous = true;
     }
     const trim = Math.max(0, combined.length - needle.length + 1);
     tail = combined.slice(trim);
@@ -59,10 +73,13 @@ async function locateEvidence(
       offset: piece.offset + Math.max(0, trim - piece.start),
     }));
   }
-  return matches;
+  if (!bestPartial || bestPartial.ambiguous) return exact;
+  const { page, start, end } = bestPartial;
+  matches.set(page, { start, end });
+  return { matches, partial: true };
 }
 
-function drawEvidence(layer: TextLayer, overlay: HTMLElement, match: MatchRange) {
+function drawEvidence(layer: TextLayer, overlay: HTMLElement, match: EvidenceRange) {
   const origin = overlay.getBoundingClientRect();
   const range = document.createRange();
   let offset = 0;
@@ -86,9 +103,64 @@ function drawEvidence(layer: TextLayer, overlay: HTMLElement, match: MatchRange)
   return overlay.firstElementChild;
 }
 
+function ScrollablePdf({ pdf }: { pdf: PDFDocumentProxy }) {
+  const container = useRef<HTMLDivElement>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    const controller = new AbortController();
+    let dispose: (() => void) | undefined;
+    const open = async () => {
+      try {
+        const { EventBus, PDFViewer } = await import('pdfjs-dist/web/pdf_viewer.mjs');
+        if (controller.signal.aborted) return;
+        const eventBus = new EventBus();
+        const options = {
+          container: element,
+          eventBus,
+          annotationMode: AnnotationMode.DISABLE,
+          enableAutoLinking: false,
+          abortSignal: controller.signal,
+        };
+        const viewer = new PDFViewer(options);
+        const fitWidth = () => {
+          if (viewer.currentScaleValue) viewer.currentScaleValue = 'page-width';
+        };
+        eventBus.on('pagesinit', () => { viewer.currentScaleValue = 'page-width'; }, { signal: controller.signal });
+        eventBus.on('pagechanging', ({ pageNumber }: { pageNumber: number }) => setCurrentPage(pageNumber),
+          { signal: controller.signal });
+        const observer = new ResizeObserver(fitWidth);
+        observer.observe(element);
+        dispose = () => { observer.disconnect(); viewer.setDocument(null); };
+        viewer.setDocument(pdf);
+        await viewer.firstPagePromise;
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      }
+    };
+    void open();
+    return () => {
+      dispose?.();
+      controller.abort();
+    };
+  }, [pdf]);
+
+  return <>
+    {failed && <p className="document-viewer-message" role="alert">This PDF could not be previewed. Download the original to open it.</p>}
+    <div className="document-viewer-toolbar"><span>Page {currentPage} of {pdf.numPages}</span></div>
+    <div className="document-viewer-scroll-frame">
+      <div ref={container} className="document-viewer-scroll document-viewer-continuous" tabIndex={0} aria-label="PDF document">
+        <div className="pdfViewer" />
+      </div>
+    </div>
+  </>;
+}
+
 export default function PdfDocumentPane({ file, evidence }: { file: Blob; evidence?: DocumentEvidence }) {
-  const [opened, setOpened] = useState<{ pdf: PDFDocumentProxy; matches: Matches }>();
-  const [pageNumber, setPageNumber] = useState(1);
+  const [opened, setOpened] = useState<{ pdf: PDFDocumentProxy; pageNumber: number } & LocatedEvidence>();
   const [width, setWidth] = useState(0);
   const [loadError, setLoadError] = useState('');
   const [pageError, setPageError] = useState('');
@@ -105,11 +177,12 @@ export default function PdfDocumentPane({ file, evidence }: { file: Blob; eviden
         task = getDocument({ data, enableXfa: false, useWasm: false });
         const pdf = await task.promise;
         if (controller.signal.aborted) return;
-        const matches = evidence ? await locateEvidence(pdf, evidence, controller.signal) : new Map();
+        const located = evidence ? await locateEvidence(pdf, evidence, controller.signal)
+          : { matches: new Map<number, EvidenceRange>(), partial: false };
         if (controller.signal.aborted) return;
-        const firstCitation = evidence?.pages.find((page) => page >= 1 && page <= pdf.numPages);
-        setPageNumber(matches.keys().next().value ?? firstCitation ?? 1);
-        setOpened({ pdf, matches });
+        const pageNumber = located.matches.keys().next().value
+          ?? evidence?.pages.find((page) => page >= 1 && page <= pdf.numPages) ?? 1;
+        setOpened({ pdf, pageNumber, ...located });
       } catch {
         if (!controller.signal.aborted) setLoadError('The PDF could not be opened here. Download the original to inspect it.');
       }
@@ -131,13 +204,13 @@ export default function PdfDocumentPane({ file, evidence }: { file: Blob; eviden
 
   useEffect(() => {
     const sheet = paper.current;
-    if (!sheet || !opened || !width) return;
+    if (!sheet || !opened || !width || !evidence) return;
     let stopped = false;
     let render: RenderTask | undefined;
     let text: TextLayer | undefined;
     const draw = async () => {
       try {
-        const page = await opened.pdf.getPage(pageNumber);
+        const page = await opened.pdf.getPage(opened.pageNumber);
         if (stopped) return;
         const original = page.getViewport({ scale: 1 });
         const scale = Math.min(1.55, Math.max(width - 24, 1) / original.width);
@@ -165,12 +238,12 @@ export default function PdfDocumentPane({ file, evidence }: { file: Blob; eviden
         await Promise.all([render.promise, text.render()]);
         if (stopped) return;
         setPageError('');
-        const match = opened.matches.get(pageNumber);
+        const match = opened.matches.get(opened.pageNumber);
         const marker = match && drawEvidence(text, highlights, match);
         if (marker) marker.scrollIntoView({ block: 'center', inline: 'nearest' });
         else if (scroll.current) scroll.current.scrollTop = 0;
       } catch {
-        if (!stopped) setPageError('This page could not be rendered. Try another page or download the original.');
+        if (!stopped) setPageError('This page could not be rendered. Download the original to inspect it.');
       }
     };
     void draw();
@@ -179,40 +252,31 @@ export default function PdfDocumentPane({ file, evidence }: { file: Blob; eviden
       render?.cancel();
       text?.cancel();
     };
-  }, [opened, pageNumber, width]);
+  }, [opened, width, evidence]);
 
-  const goToPage = (page: number) => {
-    setPageError('');
-    setPageNumber(page);
-  };
-  const firstMatch = opened?.matches.keys().next().value;
+  if (opened && !evidence) return <ScrollablePdf pdf={opened.pdf} />;
 
   return <>
-    {opened && <div className="document-viewer-toolbar" aria-label="Page controls">
-      <button type="button" className="document-viewer-action" aria-label="Previous page" disabled={pageNumber === 1}
-        onClick={() => goToPage(pageNumber - 1)}><ChevronLeft size={17} /></button>
-      <label>Page <input type="number" min={1} max={opened.pdf.numPages} value={pageNumber}
-        onChange={(event) => {
-          const value = event.target.valueAsNumber;
-          if (Number.isInteger(value) && value >= 1 && value <= opened.pdf.numPages) goToPage(value);
-        }} /> of {opened.pdf.numPages}</label>
-      <button type="button" className="document-viewer-action" aria-label="Next page" disabled={pageNumber === opened.pdf.numPages}
-        onClick={() => goToPage(pageNumber + 1)}><ChevronRight size={17} /></button>
-      {firstMatch !== undefined && <button type="button" className="document-viewer-action document-viewer-jump"
-        onClick={() => {
-          if (pageNumber === firstMatch) paper.current?.querySelector('.document-viewer-highlights > div')?.scrollIntoView({ block: 'center' });
-          else goToPage(firstMatch);
-        }}>Go to highlight</button>}
+    {opened && <div className="document-viewer-toolbar" aria-label="Cited page">
+      <span>Page {opened.pageNumber} of {opened.pdf.numPages}</span>
+      {opened.matches.size > 0 && <button type="button" className="document-viewer-action document-viewer-jump"
+        onClick={() => paper.current?.querySelector('.document-viewer-highlights > div')?.scrollIntoView({ block: 'center' })}>
+        Go to highlight
+      </button>}
     </div>}
-    {opened && evidence && !opened.matches.size && <p className="document-viewer-notice" role="status">
-      The cited quote could not be matched to selectable PDF text.
+    {opened && opened.matches.size > 1 && <p className="document-viewer-notice" role="status">
+      This quote continues onto another page. The excerpt on this page is highlighted.
+    </p>}
+    {opened && evidence?.text.trim() && (opened.partial || !opened.matches.size) && <p className="document-viewer-notice" role="status">
+      {opened.partial ? 'Partial match. The matching excerpt is highlighted.'
+        : 'The cited quote could not be matched to selectable PDF text.'}
     </p>}
     <div className="document-viewer-scroll" tabIndex={0} ref={scroll} aria-label="PDF preview">
       {(loadError || pageError) && <p className="document-viewer-message" role="alert">{loadError || pageError}</p>}
       {!opened && !loadError && <p className="document-viewer-message" role="status">
         {evidence ? 'Locating cited text…' : 'Opening PDF…'}
       </p>}
-      {opened && <div className="document-viewer-paper" aria-label={`PDF page ${pageNumber}`} ref={paper} />}
+      {opened && <div className="document-viewer-paper" aria-label={`PDF page ${opened.pageNumber}`} ref={paper} />}
     </div>
   </>;
 }
