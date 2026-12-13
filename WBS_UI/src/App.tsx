@@ -679,6 +679,7 @@ function WorkspaceApp({
             project={selectedProject}
             template={null}
             versionId={selectedWbsVersionId}
+            navigationGuardRef={reviewNavigationGuard}
             initialTab={targetResultTab}
             onBack={handleBackToProject}
           />
@@ -849,6 +850,7 @@ function WorkspaceApp({
           project={workflow.project}
           template={workflow.template}
           versionId={workflow.wbsVersionId ?? undefined}
+          navigationGuardRef={reviewNavigationGuard}
           historicalOutput={Boolean(workflow.recovery && workflow.recovery.input_compatibility !== 'CURRENT')}
           initialTab={targetResultTab}
           onBack={handleBackToProject}

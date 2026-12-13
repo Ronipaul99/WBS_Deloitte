@@ -31,13 +31,25 @@ export function updateWbs(
   tree: WbsNode[],
   scopeCoverage?: ScopeCoverageData,
   signal?: AbortSignal,
+  expectedRevision?: number,
 ): Promise<WbsVersionResponse> {
   return apiRequest(`/tenants/${tenantId}/wbs/${versionId}`, {
     method: 'PUT',
     body: JSON.stringify({
       tree,
       ...(scopeCoverage ? { scope_coverage: scopeCoverage } : {}),
+      ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
     }),
+    signal,
+  });
+}
+
+export function resetWbs(
+  tenantId: string, versionId: string, expectedRevision: number, signal?: AbortSignal,
+): Promise<WbsVersionResponse> {
+  return apiRequest(`/tenants/${tenantId}/wbs/${versionId}/reset`, {
+    method: 'POST',
+    body: JSON.stringify({ expected_revision: expectedRevision }),
     signal,
   });
 }

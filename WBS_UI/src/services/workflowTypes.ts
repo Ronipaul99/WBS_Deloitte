@@ -178,7 +178,9 @@ export interface WbsVersionResponse {
   tenant_id: string;
   project_id: string;
   generation_job_id: string | null;
+  source_document_id?: string | null;
   version_number: number;
+  revision?: number;
   status: string;
   tree: Array<Record<string, unknown>>;
   scope_coverage: Record<string, unknown>;
@@ -391,6 +393,15 @@ export interface ProjectSummaryResponse {
   sections: SummarySectionItem[];
 }
 
+export type WbsSourceClassification = 'rfp_and_wbs' | 'ai_added' | 'needs_review';
+
+export interface WbsSourceEvidence {
+  text: string;
+  document: string;
+  section: string;
+  pages?: number[];
+}
+
 export interface WbsNode {
   id: string;
   code: string;
@@ -401,8 +412,10 @@ export interface WbsNode {
   template: string;
   confidence: number;
   isAiAdded?: boolean;
+  sourceClassification?: WbsSourceClassification;
+  requirementIds?: string[];
   description: string;
-  evidence?: { text: string; document: string; section: string };
+  evidence?: WbsSourceEvidence;
   children?: WbsNode[];
 }
 
@@ -435,10 +448,13 @@ export interface UnmappedRequirement {
   title: string;
   sourceDoc: string;
   reason: string;
+  evidence?: WbsSourceEvidence;
 }
 
 export interface WbsResultPayload {
   versionId: string;
+  revision: number;
+  sourceDocumentId?: string;
   projectId: string;
   projectName: string;
   templateName: string;

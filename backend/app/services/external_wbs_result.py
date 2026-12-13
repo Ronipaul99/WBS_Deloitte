@@ -8,6 +8,13 @@ from pydantic import BaseModel, Field, StringConstraints
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 
 
+class ActivityClassification(BaseModel):
+    status: str | None = None
+    color: str | None = None
+    display_color: str | None = None
+    rfp_supported: bool | None = None
+
+
 class Node(BaseModel):
     node_id: Identifier
     parent_id: Identifier | None
@@ -17,11 +24,42 @@ class Node(BaseModel):
     description: str = Field(max_length=32_000)
     requirement_ids: list[Identifier] = Field(default_factory=list)
     evidence_ids: list[Identifier] = Field(default_factory=list)
+    origin: str | None = None
+    node_type: str | None = None
+    activity_classification: ActivityClassification | None = None
+
+    def source_classification(self, legacy_evidence: bool) -> str | None:
+        classification = self.activity_classification
+        if self.node_type == "STRUCTURAL" or (
+            classification and classification.status == "STRUCTURE"
+        ):
+            return None
+        if classification and classification.status == "UNRESOLVED":
+            return "needs_review"
+        if classification and (
+            classification.rfp_supported is True or "GREEN" in {
+                classification.color, classification.display_color,
+            }
+        ):
+            return "rfp_and_wbs"
+        if (
+            self.origin in {"AI_ADDED", "AI_SUGGESTED", "DOMAIN_PROPOSED", "DOMAIN_INFERRED"}
+            or (
+                classification and classification.status == "CLASSIFIED"
+                and classification.rfp_supported is False
+                and {classification.color, classification.display_color} & {"YELLOW", "AMBER"}
+            )
+        ):
+            return "ai_added"
+        if classification is None and legacy_evidence:
+            return "rfp_and_wbs"
+        return None
 
 
 class Requirement(BaseModel):
     requirement_id: Identifier
     description: str = Field(min_length=1, max_length=32_000)
+    evidence_ids: list[Identifier] = Field(default_factory=list)
 
 
 class Evidence(BaseModel):
@@ -35,6 +73,11 @@ class Coverage(BaseModel):
     unmapped_requirement_ids: list[Identifier] = Field(default_factory=list)
 
 
+class ScopeModel(BaseModel):
+    actionable_fact_ids: list[Identifier] | None = None
+    unmapped_actionable_fact_ids: list[Identifier] = Field(default_factory=list)
+
+
 class ResultData(BaseModel):
     document_id: UUID
     project_id: UUID
@@ -45,6 +88,7 @@ class ResultData(BaseModel):
     scope_register: list[Requirement] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
     coverage: Coverage = Field(default_factory=Coverage)
+    scope_model: ScopeModel = Field(default_factory=ScopeModel)
     unresolved_issues: list[Annotated[str, Field(max_length=2000)]] = Field(default_factory=list)
 
 
@@ -65,6 +109,23 @@ class WbsResult(BaseModel):
         if len(nodes) != len(data.nodes) or len({node.code for node in data.nodes}) != len(nodes):
             raise ValueError("Duplicate WBS node ID or code")
         evidence = {item.evidence_id: item for item in data.evidence}
+
+        def first_evidence(ids: list[str]) -> dict:
+            source = next((evidence[id_] for id_ in ids if id_ in evidence), None)
+            if source is None:
+                return {}
+            pages = ", ".join(map(str, source.pages))
+            return {"evidence": {
+                "text": source.quote,
+                "document": data.filename,
+                "section": f"PDF pages {pages}" if pages else "Source excerpt",
+                "pages": source.pages,
+            }}
+
+        requirements = {item.requirement_id: item for item in data.scope_register}
+        actionable = data.scope_model.actionable_fact_ids
+        if actionable is not None:
+            requirements = {key: requirements[key] for key in actionable if key in requirements}
         tree = {}
         for node in data.nodes:
             parent = nodes.get(node.parent_id) if node.parent_id is not None else None
@@ -81,17 +142,8 @@ class WbsResult(BaseModel):
                 "parent": node.parent_id or "Root",
                 "description": node.description,
                 "children": [],
+                **first_evidence(node.evidence_ids),
             }
-            first_source = next(
-                (evidence[id_] for id_ in node.evidence_ids if id_ in evidence), None
-            )
-            if first_source:
-                pages = ", ".join(map(str, first_source.pages))
-                tree[node.node_id]["evidence"] = {
-                    "text": first_source.quote,
-                    "document": data.filename,
-                    "section": f"PDF pages {pages}" if pages else "Source excerpt",
-                }
         roots = []
         for node in data.nodes:
             target = roots if node.parent_id is None else tree[node.parent_id]["children"]
@@ -99,10 +151,20 @@ class WbsResult(BaseModel):
         for node in data.nodes:
             entry = tree[node.node_id]
             entry["type"] = "Phase" if entry["children"] or node.level == 0 else "Work Package"
+            classification = node.source_classification(
+                not entry["children"] and node.level > 0 and "evidence" in entry
+                and bool(requirements.keys() & set(node.requirement_ids))
+            )
+            if classification is not None:
+                entry["sourceClassification"] = classification
+            if classification == "ai_added":
+                entry["isAiAdded"] = True
+            if node.requirement_ids:
+                entry["requirementIds"] = node.requirement_ids
 
-        requirements = {item.requirement_id: item for item in data.scope_register}
         mapped = requirements.keys() & {id_ for node in data.nodes for id_ in node.requirement_ids}
         unmapped = (requirements.keys() - mapped) | set(data.coverage.unmapped_requirement_ids)
+        unmapped.update(data.scope_model.unmapped_actionable_fact_ids)
         unmapped &= requirements.keys()
         total = len(requirements)
         mapped_count = total - len(unmapped)
@@ -118,12 +180,14 @@ class WbsResult(BaseModel):
                     "title": requirement.description,
                     "sourceDoc": data.filename,
                     "reason": "The generation service left it unmapped.",
+                    **first_evidence(requirement.evidence_ids),
                 }
                 for id_, requirement in requirements.items()
                 if id_ in unmapped
             ],
             "external_wbs_review": {
                 "status": self.status,
+                "source_classification_version": 1,
                 "review_status": data.review_status,
                 "discovery_complete": data.coverage.discovery_complete,
                 "unresolved_issues": data.unresolved_issues,

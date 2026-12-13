@@ -11,7 +11,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
-HEAD = "c92e6b4a710d"
+HEAD = "2d7e0af36b85"
 
 
 def run_alembic(database, *arguments, success=True):
@@ -41,6 +41,7 @@ def test_both_original_migrations_remain_ancestors_of_one_head():
     config.set_main_option("script_location", str(ROOT / "migrations"))
     script = ScriptDirectory.from_config(config)
     assert script.get_heads() == [HEAD]
+    assert script.get_revision(HEAD).down_revision == "c5d29e7a14b8"
     assert script.get_revision("a13d9e7b602c").down_revision == "e71c4a9b203d"
     assert script.get_revision("f31a0d8c72e9").down_revision == "e71c4a9b203d"
 

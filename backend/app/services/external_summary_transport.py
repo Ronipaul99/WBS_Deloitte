@@ -11,8 +11,11 @@ from app.core.config import Settings
 from app.schemas.external_summary import SubmissionAcknowledgement, SubmissionBody
 from app.services.document_workflow_resume import digest_json
 
-ORIGIN = "https://briefly-equal-saves-formed.trycloudflare.com"
+ORIGIN = "https://euros-concepts-cave-submit.trycloudflare.com"
 PATH = "/api/v2.1/project-summary"
+# Retain the provider's original identity for persisted request fingerprints.
+# Only ORIGIN is used as an HTTP destination.
+PROVIDER_IDENTITY = "https://briefly-equal-saves-formed.trycloudflare.com"
 
 
 class SubmissionFailure(Exception):
@@ -31,10 +34,10 @@ class SubmissionConfiguration:
 
     @property
     def fingerprint(self) -> str:
-        # Rotation does not change destination or pinned non-secret policy.
+        # Tunnel rotation preserves the provider identity and submission policy.
         return digest_json(
             [
-                ORIGIN,
+                PROVIDER_IDENTITY,
                 PATH,
                 self.connect_timeout,
                 self.total_timeout,

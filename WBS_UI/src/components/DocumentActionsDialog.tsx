@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Eye, FileText, LoaderCircle } from 'lucide-react';
 import { documentWorkflows } from '../services/documentWorkflowsApi';
-import { readDocumentFile } from '../services/documentsApi';
 import type { DocumentResponse, WorkflowState } from '../services/workflowTypes';
+import DocumentViewer from './DocumentViewer';
 import WorkflowDialog from './WorkflowDialog';
 import WorkflowStatusBadge from './WorkflowStatusBadge';
 import { workflowFileSize, workflowStageLabel } from './workflowUi';
@@ -21,9 +21,8 @@ export default function DocumentActionsDialog({ tenantId, document, onClose, onR
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [preview, setPreview] = useState<{ url: string; type: string } | null>(null);
+  const [viewingDocument, setViewingDocument] = useState(false);
   const controller = useRef<AbortController | null>(null);
-  const objectUrl = useRef<string | null>(null);
 
   useEffect(() => {
     const request = new AbortController();
@@ -38,28 +37,8 @@ export default function DocumentActionsDialog({ tenantId, document, onClose, onR
         if (!request.signal.aborted) setLoadError('Saved workflows are unavailable. Close and reopen to retry. You can still view the document.');
       })
       .finally(() => { if (!request.signal.aborted) setLoading(false); });
-    return () => {
-      request.abort();
-      if (objectUrl.current) URL.revokeObjectURL(objectUrl.current);
-    };
+    return () => request.abort();
   }, [tenantId, document.id, document.project_id]);
-
-  const viewDocument = async () => {
-    if (preview) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const { blob } = await readDocumentFile(tenantId, document, controller.current?.signal);
-      if (controller.current?.signal.aborted) return;
-      const url = URL.createObjectURL(blob);
-      objectUrl.current = url;
-      setPreview({ url, type: blob.type.split(';')[0] });
-    } catch {
-      if (!controller.current?.signal.aborted) setError('The document could not be opened. Please try again.');
-    } finally {
-      if (!controller.current?.signal.aborted) setBusy(false);
-    }
-  };
 
   const goToWorkflow = async () => {
     if (!selected || !onResume) return;
@@ -76,12 +55,12 @@ export default function DocumentActionsDialog({ tenantId, document, onClose, onR
     }
   };
 
-  return <WorkflowDialog title="Your document" eyebrow="Project source material"
+  return <><WorkflowDialog title="Your document" eyebrow="Project source material"
     description="View the original file or continue from its current saved workflow stage."
     icon={<FileText size={25} />} onClose={onClose} busy={busy}
     footer={<>
       <button type="button" className="workflow-button workflow-button-secondary" data-dialog-focus
-        disabled={busy} onClick={() => void viewDocument()}><Eye size={16} /> View document</button>
+        disabled={busy} onClick={() => setViewingDocument(true)}><Eye size={16} /> View document</button>
       <button type="button" className="workflow-button workflow-button-primary"
         disabled={busy || loading || !selected || !onResume} onClick={() => void goToWorkflow()}>
         {busy ? <LoaderCircle size={16} className="workflow-spin" /> : <ArrowRight size={16} />} Go to workflow
@@ -102,11 +81,7 @@ export default function DocumentActionsDialog({ tenantId, document, onClose, onR
               </select>
             </label>}
     {error && <p role="alert" className="workflow-alert">{error}</p>}
-    {preview && <div className="document-file-preview">
-      {['application/pdf', 'text/plain'].includes(preview.type)
-        ? <iframe src={preview.url} title={`Preview of ${document.file_name}`} />
-        : <p className="workflow-notice">This file format opens in its desktop application.</p>}
-      <a className="workflow-text-button" href={preview.url} download={document.file_name}>Download original file</a>
-    </div>}
-  </WorkflowDialog>;
+  </WorkflowDialog>
+    {viewingDocument && <DocumentViewer tenantId={tenantId} source={document} onClose={() => setViewingDocument(false)} />}
+  </>;
 }

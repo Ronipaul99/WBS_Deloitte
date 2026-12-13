@@ -1,6 +1,7 @@
 """Track the provider-owned job and import its result into the local workflow."""
 
 import re
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -12,8 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.routes.helpers import require_ready_active_run
 from app.core.config import Settings
 from app.db.session import ensure_tenant_transaction
+from app.models.document_workflows import DocumentWorkflow
 from app.models.domain import DocumentSummary, Job, JobType, ProcessingStatus, Project, WbsVersion
-from app.schemas.domain import JobResponse
+from app.schemas.domain import JobResponse, WbsVersionResponse
 from app.services import external_wbs_transport as transport
 from app.services.document_content import utc
 from app.services.document_workflow_resume import load_workflow
@@ -266,9 +268,13 @@ async def import_result(db: AsyncSession, job: Job, settings: Settings) -> JobRe
         )
     ).one_or_none()
 
-    if result is None or (
-        result.payload in ({}, None) and (result.size or 0) <= transport.MAX_RESULT_BYTES
-    ):
+    if result is not None and (result.size or 0) > transport.MAX_RESULT_BYTES:
+        limit_mib = transport.MAX_RESULT_BYTES // (1024 * 1024)
+        raise ResultUnavailable(
+            422, detail=f"The completed WBS result exceeds the {limit_mib} MiB import limit."
+        )
+
+    if result is None or result.payload in ({}, None):
         if datetime.now(UTC) - utc(view.updated_at) > timedelta(
             seconds=settings.external_summary_import_grace_seconds,
         ):
@@ -311,6 +317,7 @@ async def import_result(db: AsyncSession, job: Job, settings: Settings) -> JobRe
         version_number=(last_version or 0) + 1,
         tree=tree,
         scope_coverage=coverage,
+        generated_snapshot={"tree": tree, "scope_coverage": coverage},
     )
     db.add(version)
     await db.flush()
@@ -324,3 +331,86 @@ async def import_result(db: AsyncSession, job: Job, settings: Settings) -> JobRe
     await db.flush()
     await db.refresh(job)
     return local_status(job)
+
+
+async def original_external_draft(
+    db: AsyncSession, version: WbsVersion
+) -> tuple[list, dict] | None:
+    """Recover a historical draft from its exact provider job and processing run."""
+    if not version.workflow_id or not version.generation_job_id:
+        return
+    workflow = await db.get(DocumentWorkflow, version.workflow_id)
+    job = await db.get(Job, version.generation_job_id)
+    if (
+        workflow is None or job is None or not is_external(job)
+        or (job.tenant_id, job.project_id, job.workflow_id)
+        != (version.tenant_id, version.project_id, workflow.id)
+        or (workflow.tenant_id, workflow.project_id)
+        != (version.tenant_id, version.project_id)
+        or workflow.processing_run_id is None
+        or str(workflow.document_id) != job.request_payload.get("document_id")
+        or job.result_payload.get("wbs_version_id") != str(version.id)
+        or "external_job_id" not in job.result_payload
+    ):
+        return
+    size = byte_size(db, Job.result_payload)
+    try:
+        payload = await db.scalar(
+            select(Job.result_payload).where(
+                *provider_scope(job), size <= transport.MAX_RESULT_BYTES,
+                func.upper(Job.status) == "COMPLETED", Job.progress == 100,
+            )
+        )
+        if not payload:
+            return
+        return WbsResult.model_validate(payload).draft(
+            document_id=workflow.document_id, project_id=workflow.project_id,
+            run_id=workflow.processing_run_id,
+        )
+    except ValueError:
+        return
+
+
+async def restore_source_classification(
+    db: AsyncSession, version: WbsVersion, response: WbsVersionResponse
+) -> None:
+    # Older imports discarded the provider metadata. Restore it without changing the saved tree.
+    review = version.scope_coverage.get("external_wbs_review")
+    if not isinstance(review, dict) or review.get("source_classification_version"):
+        return
+    if version.generated_snapshot:
+        original = version.generated_snapshot["tree"]
+        coverage = deepcopy(version.generated_snapshot["scope_coverage"])
+    else:
+        snapshot = await original_external_draft(db, version)
+        if snapshot is None:
+            return
+        original, coverage = snapshot
+
+    def nodes(tree: list[dict]):
+        for node in tree:
+            yield node
+            yield from nodes(node.get("children") or [])
+
+    source_nodes = {node["id"]: node for node in nodes(original)}
+    tree = deepcopy(response.tree)
+    for node in nodes(tree):
+        source = source_nodes.get(node.get("id"))
+        if source is not None:
+            for key in ("sourceClassification", "requirementIds", "isAiAdded"):
+                if key in source:
+                    node.setdefault(key, source[key])
+    response.tree = tree
+
+    if version.revision > 1:
+        saved = version.scope_coverage.get("unmappedRequirements", [])
+        remaining_ids = {item.get("id") for item in saved if isinstance(item, dict)}
+        remaining = [
+            item for item in coverage["unmappedRequirements"] if item["id"] in remaining_ids
+        ]
+        coverage["unmappedRequirements"] = remaining
+        total = coverage["totalRequirements"]
+        coverage["mappedCount"] = total - len(remaining)
+        coverage["gapCount"] = len(remaining)
+        coverage["overallScore"] = round(coverage["mappedCount"] / total * 100) if total else 0
+    response.scope_coverage = {**response.scope_coverage, **coverage}

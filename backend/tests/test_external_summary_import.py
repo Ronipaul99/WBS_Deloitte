@@ -577,7 +577,9 @@ def test_step4_migration_recovery_preserves_legacy_summary_and_vectors():
 
     from tests.external_summary_schema_support import pre_import_metadata
 
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == ["c5d29e7a14b8"]
+    scripts = ScriptDirectory.from_config(Config("alembic.ini"))
+    assert len(scripts.get_heads()) == 1
+    assert "f05c8e31b742" in {revision.revision for revision in scripts.walk_revisions()}
     path = Path("migrations/versions/f05c8e31b742_external_summary_result_import.py")
     spec = importlib.util.spec_from_file_location("isolated_step4_migration", path)
     migration = importlib.util.module_from_spec(spec)

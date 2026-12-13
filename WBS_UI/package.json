@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "lucide-react": "^1.52.0",
+    "pdfjs-dist": "6.5.438",
     "react": "latest",
     "react-dom": "latest"
   },

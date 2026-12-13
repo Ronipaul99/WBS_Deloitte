@@ -181,6 +181,11 @@ class GenerationCreate(BaseModel):
 class WbsVersionUpdate(BaseModel):
     tree: list[dict[str, Any]]
     scope_coverage: dict[str, Any] | None = None
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class WbsVersionReset(BaseModel):
+    expected_revision: int = Field(ge=1)
 
 
 class WbsVersionResponse(ORMModel):
@@ -188,7 +193,9 @@ class WbsVersionResponse(ORMModel):
     tenant_id: UUID
     project_id: UUID
     generation_job_id: UUID | None
+    source_document_id: UUID | None = None
     version_number: int
+    revision: int
     status: str
     tree: list[dict[str, Any]]
     scope_coverage: dict[str, Any]

@@ -615,6 +615,7 @@ class WbsVersion(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(20), default="DRAFT")
     tree: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     scope_coverage: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    generated_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
 class ValidationRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):

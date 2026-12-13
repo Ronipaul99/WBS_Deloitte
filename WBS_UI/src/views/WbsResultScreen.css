@@ -83,6 +83,12 @@
   flex-wrap: wrap;
 }
 
+.wbs-edit-status {
+  margin: 0 0 12px;
+  color: #36577d;
+  font-size: 13px;
+}
+
 .wbs-btn-regenerate {
   display: inline-flex;
   align-items: center;
@@ -321,6 +327,32 @@
   background-color: #e0f2fe;
 }
 
+.wbs-drag-handle {
+  flex: 0 0 24px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: grab;
+}
+
+.wbs-drag-handle:hover,
+.wbs-drag-handle:focus-visible { background: #2c5c9d20; }
+.wbs-drag-handle:focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
+.wbs-drag-handle:active { cursor: grabbing; }
+.wbs-tree-row-dragging { opacity: .45; }
+
+.wbs-root-drop {
+  justify-content: center;
+  background: #f3f7fd;
+  color: #244c85;
+}
+
 .wbs-tree-row-left {
   display: flex;
   align-items: center;
@@ -374,7 +406,93 @@
   text-align: right;
   flex-shrink: 0;
   padding-left: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
 }
+
+.wbs-source-label {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  padding: 3px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.25;
+  color: var(--wbs-source-ink);
+  background-color: var(--wbs-source-strong);
+}
+
+.wbs-source-rfp_and_wbs {
+  --wbs-source-ink: #11613f;
+  --wbs-source-fill: #edf9f1;
+  --wbs-source-strong: #d2f0df;
+  --wbs-source-edge: #239363;
+}
+
+.wbs-source-ai_added {
+  --wbs-source-ink: #7c4700;
+  --wbs-source-fill: #fff6e4;
+  --wbs-source-strong: #fbe7b9;
+  --wbs-source-edge: #ba7816;
+}
+
+.wbs-source-rfp_only {
+  --wbs-source-ink: #a32329;
+  --wbs-source-fill: #fce9e9;
+  --wbs-source-strong: #f8d5d5;
+  --wbs-source-edge: #d74f56;
+}
+
+.wbs-source-needs_review {
+  --wbs-source-ink: #475569;
+  --wbs-source-fill: #f4f6f9;
+  --wbs-source-strong: #e6ebf1;
+  --wbs-source-edge: #8290a3;
+}
+
+.wbs-source-step {
+  color: var(--wbs-source-ink);
+  background-color: var(--wbs-source-fill);
+  box-shadow: inset 3px 0 var(--wbs-source-edge);
+}
+
+.wbs-tree-row.wbs-source-step:hover,
+.wbs-tree-row.wbs-source-step:active,
+.wbs-tree-row-selected.wbs-source-step {
+  background-color: var(--wbs-source-strong);
+}
+
+.wbs-tree-row.wbs-drop-inside, .wbs-root-drop.wbs-drop-inside {
+  outline: 2px solid #2563eb;
+  outline-offset: -2px;
+}
+
+.wbs-tree-row.wbs-drop-before { box-shadow: inset 0 3px #2563eb; }
+.wbs-tree-row.wbs-drop-after { box-shadow: inset 0 -3px #2563eb; }
+
+.wbs-tree-row-selected.wbs-source-step {
+  box-shadow: inset 4px 0 var(--wbs-source-edge), inset 0 0 0 1px var(--wbs-source-edge);
+}
+
+.wbs-source-step :is(.wbs-tree-node-code, .wbs-tree-node-name, .wbs-tree-node-type,
+  .wbs-tree-toggle-btn, .wbs-inspector-title, .wbs-unmapped-code, .wbs-unmapped-item-title,
+  .wbs-unmapped-desc) {
+  color: var(--wbs-source-ink);
+}
+
+.wbs-missing-preview {
+  padding: 12px;
+  border-top: 1px solid #f1d4d5;
+  background: #fffafa;
+}
+
+.wbs-missing-preview-heading { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.wbs-missing-preview ul { display: grid; gap: 4px; margin: 8px 0 0; padding: 0; list-style: none; }
+.wbs-missing-preview li { padding: 7px 10px; border-radius: 4px; font-size: 13px; overflow-wrap: anywhere; }
+.wbs-unmapped-item .wbs-source-label { margin-left: 8px; }
 
 /* Inspector Details Card */
 .wbs-inspector-card {
@@ -395,6 +513,11 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.wbs-inspector-header.wbs-source-step {
+  border-radius: 6px;
+  padding: 10px 12px;
 }
 
 .wbs-inspector-title {
@@ -751,8 +874,7 @@
   align-items: center;
   justify-content: space-between;
   padding: 12px 16px;
-  background-color: #fffbeb;
-  border: 1px solid #fde68a;
+  border: 1px solid var(--wbs-source-strong);
   border-radius: 6px;
   flex-wrap: wrap;
   gap: 10px;
@@ -782,7 +904,7 @@
   padding: 6px 12px;
   font-size: 12px;
   font-weight: 600;
-  background-color: #d97706;
+  background-color: #a32329;
   color: #ffffff;
   border: none;
   border-radius: 4px;
@@ -973,27 +1095,6 @@
   border: 1px solid #cbd5e1;
   border-radius: 5px;
   cursor: pointer;
-}
-
-.wbs-evidence-preview-box {
-  margin-top: 14px;
-  background-color: #f8fafc;
-  padding: 16px;
-  border-radius: 6px;
-}
-
-.wbs-evidence-section-header {
-  font-size: 12px;
-  font-weight: 600;
-  color: #64748b;
-  margin-bottom: 4px;
-}
-
-.wbs-evidence-dialog-text {
-  font-size: 13px;
-  color: #1e293b;
-  line-height: 1.6;
-  margin: 0;
 }
 
 /* Modal Form Helpers */

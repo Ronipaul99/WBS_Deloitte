@@ -13,7 +13,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.models.document_workflows import DocumentWorkflow
-from app.models.domain import Document, DocumentSummary, Job, TenantMembership
+from app.models.domain import Document, DocumentSummary, Job, TenantMembership, WbsVersion
 from app.services import external_summary_import as importer
 from app.services import external_wbs_transport
 from tests.test_document_deduplication_api import get_state
@@ -67,12 +67,29 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
             "nodes": [
                 {"node_id": "P.01", "parent_id": "P", "code": "P.01", "level": 1,
                  "title": "Plan work", "description": "Plan the deliverables",
-                 "requirement_ids": ["R1"]},
+                 "requirement_ids": ["R1"], "evidence_ids": ["E1"],
+                 "activity_classification": {"status": "CLASSIFIED", "display_color": "GREEN"}},
                 {"node_id": "P", "parent_id": None, "code": "P", "level": 0,
                  "title": "Project", "description": "Project root"},
+                {"node_id": "P.02", "parent_id": "P", "code": "P.02", "level": 1,
+                 "title": "Suggest a rehearsal", "description": "Additional planning",
+                 "activity_classification": {"status": "CLASSIFIED", "display_color": "YELLOW",
+                                             "rfp_supported": False}},
+                {"node_id": "P.03", "parent_id": "P", "code": "P.03", "level": 1,
+                 "title": "Review owner", "description": "Owner is uncertain",
+                 "activity_classification": {"status": "UNRESOLVED", "rfp_supported": False}},
+                {"node_id": "P.01.01", "parent_id": "P.01", "code": "P.01.01", "level": 2,
+                 "title": "Prepare a checklist", "description": "Child step"},
             ],
-            "scope_register": [{"requirement_id": "R1", "description": "Plan the work"}],
+            "scope_register": [
+                {"requirement_id": "R1", "description": "Plan the work"},
+                {"requirement_id": "R2", "description": "Record acceptance",
+                 "evidence_ids": ["E1"]},
+                {"requirement_id": "F1", "description": "Background detail"},
+            ],
+            "evidence": [{"evidence_id": "E1", "quote": "Plan the work", "pages": [2, 3]}],
             "coverage": {"discovery_complete": False, "unmapped_requirement_ids": []},
+            "scope_model": {"actionable_fact_ids": ["R1", "R2"]},
             "unresolved_issues": ["Review the work plan."],
         },
     }
@@ -80,7 +97,7 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
 
     async def provider_api(request):
         assert request.method == "POST"
-        assert str(request.url) == "https://briefly-equal-saves-formed.trycloudflare.com/api/v3/wbs"
+        assert str(request.url) == "https://euros-concepts-cave-submit.trycloudflare.com/api/v3/wbs"
         assert request.headers["X-API-Key"] == "synthetic-wbs-service-key"
         assert request.headers["Content-Type"] == "application/json"
         calls.append(json.loads(request.content))
@@ -153,6 +170,18 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
     assert get_state(client, workspace, created["workflow_id"])["wbs_version_id"] is None
     async with SessionLocal() as db:
         provider = await db.get(Job, provider_id)
+        provider.result_payload = {
+            **result, "data": {**result["data"], "agent_trace": "x" * (8 * 1024 * 1024)},
+        }
+        await db.commit()
+    too_large = client.post(path + "/wbs-result")
+    assert too_large.status_code == 422
+    assert too_large.json()["detail"] == "The completed WBS result exceeds the 8 MiB import limit."
+    assert get_state(client, workspace, created["workflow_id"])["wbs_version_id"] is None
+
+    result["data"]["agent_trace"] = "x" * (3 * 1024 * 1024)
+    async with SessionLocal() as db:
+        provider = await db.get(Job, provider_id)
         provider.result_payload = result
         await db.commit()
 
@@ -164,11 +193,75 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
     version_id = completed["result_payload"]["wbs_version_id"]
     assert client.post(path + "/wbs-result").json() == completed
     version = client.get(f"{base}/wbs/{version_id}").json()
+    assert version["source_document_id"] == str(document_id)
     assert version["tree"][0]["children"][0]["code"] == "P.01"
-    assert version["scope_coverage"]["external_wbs_review"]["status"] == "partial"
+    assert version["tree"][0]["children"][0]["evidence"]["pages"] == [2, 3]
+    assert [item["sourceClassification"] for item in version["tree"][0]["children"]] == [
+        "rfp_and_wbs", "ai_added", "needs_review",
+    ]
+    coverage = version["scope_coverage"]
+    assert coverage["external_wbs_review"]["status"] == "partial"
+    assert (
+        coverage["totalRequirements"], coverage["mappedCount"], coverage["gapCount"]
+    ) == (2, 1, 1)
+    assert [item["id"] for item in coverage["unmappedRequirements"]] == ["R2"]
     assert get_state(client, workspace, created["workflow_id"])["wbs_version_id"] == version_id
     async with SessionLocal() as db:
         assert (await db.get(Job, provider_id)).result_payload == result
+        stored = await db.get(WbsVersion, UUID(version_id))
+        old_tree = copy.deepcopy(stored.tree)
+        old_tree[0]["children"][0]["name"] = "Planner-edited title"
+        for node in old_tree[0]["children"]:
+            node.pop("sourceClassification")
+        stored.tree = old_tree
+        old_coverage = copy.deepcopy(stored.scope_coverage)
+        old_coverage["external_wbs_review"].pop("source_classification_version")
+        stored.scope_coverage = old_coverage
+        await db.commit()
+    restored = client.get(f"{base}/wbs/{version_id}").json()
+    assert restored["tree"][0]["children"][0]["name"] == "Planner-edited title"
+    assert restored["tree"][0]["children"][0]["sourceClassification"] == "rfp_and_wbs"
+    async with SessionLocal() as db:
+        assert (await db.get(WbsVersion, UUID(version_id))).tree == old_tree
+
+    version_path = f"{base}/wbs/{version_id}"
+    edited = copy.deepcopy(version["tree"])
+    original_branch, destination, _ = edited[0]["children"]
+    edited[0]["children"].remove(original_branch)
+    original_branch["parent"] = destination["id"]
+    destination["children"].append(original_branch)
+    saved = client.put(version_path, json={"tree": edited, "expected_revision": 1})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["revision"] == 2
+    moved = saved.json()["tree"][0]["children"][0]["children"][0]
+    assert (moved["id"], moved["parent"], moved["children"][0]["id"]) == (
+        "P.01", "P.02", "P.01.01",
+    )
+    stale_save = client.put(version_path, json={"tree": edited, "expected_revision": 1})
+    assert stale_save.status_code == 409
+    invalid = copy.deepcopy(edited)
+    invalid[0]["children"][0]["children"][0]["parent"] = "P.01"
+    assert client.put(
+        version_path, json={"tree": invalid, "expected_revision": 2}
+    ).status_code == 422
+
+    assert client.post(version_path + "/reset", json={"expected_revision": 1}).status_code == 409
+    reset = client.post(version_path + "/reset", json={"expected_revision": 2})
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["revision"] == 3
+    assert reset.json()["tree"] == version["tree"]
+    assert reset.json()["scope_coverage"] == version["scope_coverage"]
+
+    # A draft edited before the snapshot column was added can recover its provider result.
+    async with SessionLocal() as db:
+        stored = await db.get(WbsVersion, UUID(version_id))
+        stored.generated_snapshot = None
+        stored.tree = edited
+        await db.commit()
+    historical_reset = client.post(version_path + "/reset", json={"expected_revision": 3})
+    assert historical_reset.status_code == 200, historical_reset.text
+    assert historical_reset.json()["tree"] == version["tree"]
+    assert historical_reset.json()["scope_coverage"] == version["scope_coverage"]
 
 
 @pytest.mark.parametrize("failure", ["unconfirmed", "unavailable", "failed", "invalid_result"])

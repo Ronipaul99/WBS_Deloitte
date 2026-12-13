@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef, FC, ReactNode } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, FC, ReactNode, type RefObject } from 'react';
 import {
   ChevronRight,
   ChevronDown,
@@ -18,11 +18,15 @@ import {
   FileCode,
   Share2,
   ArrowLeft,
+  GripVertical,
+  Save,
 } from 'lucide-react';
 import { downloadExport, getExport, startExport } from '../services/exportsApi';
 import { pollResource } from '../services/polling';
-import { getLatestWbs, getWbsVersion, updateWbs } from '../services/wbsApi';
+import { getLatestWbs, getWbsVersion, resetWbs, updateWbs } from '../services/wbsApi';
 import { presentWbs } from '../services/workflowPresentation';
+import { savedEvidencePages } from '../services/evidenceText';
+import DocumentViewer from '../components/DocumentViewer';
 import type {
   ExportFormat,
   ProjectResponse,
@@ -30,12 +34,25 @@ import type {
   UnmappedRequirement,
   WbsNode,
   WbsResultPayload,
+  WbsSourceClassification,
+  WbsSourceEvidence,
 } from '../services/workflowTypes';
 import { useAuth } from '../auth/authContext';
 import { PERMISSIONS } from '../auth/permissions';
 import './WbsResultScreen.css';
 
 export type WbsScreenTab = 'structure' | 'coverage' | 'insights' | 'unmapped' | 'hierarchy' | 'scope';
+
+const sourceLabels: Record<WbsSourceClassification | 'rfp_only', string> = {
+  rfp_and_wbs: 'RFP and WBS',
+  ai_added: 'AI added',
+  rfp_only: 'RFP only · Missing from WBS',
+  needs_review: 'Needs source review',
+};
+
+function SourceLabel({ classification }: { classification: keyof typeof sourceLabels }) {
+  return <span className={`wbs-source-label wbs-source-${classification}`}>{sourceLabels[classification]}</span>;
+}
 
 interface WbsResultScreenProps {
   tenantId: string;
@@ -48,6 +65,7 @@ interface WbsResultScreenProps {
   onNavigateToValidation?: () => void | Promise<void>;
   onProceedToValidation?: () => void | Promise<void>;
   onRegenerate?: () => void | Promise<void>;
+  navigationGuardRef?: RefObject<((proceed: () => void) => void) | null>;
 }
 
 function findNodeRecursive(nodes: WbsNode[], id: string): WbsNode | null {
@@ -84,19 +102,29 @@ function removeNodeRecursive(nodes: WbsNode[], targetId: string): WbsNode[] {
     });
 }
 
-function insertNodeRecursive(nodes: WbsNode[], parentId: string, newNode: WbsNode): WbsNode[] {
+type DropPosition = 'before' | 'inside' | 'after';
+type DropTarget = { id: string; position: DropPosition };
+
+function insertNodeRecursive(
+  nodes: WbsNode[], parentId: string, newNode: WbsNode, adjacent?: DropTarget,
+): WbsNode[] {
+  const addAt = (siblings: WbsNode[]) => {
+    const index = adjacent ? siblings.findIndex((node) => node.id === adjacent.id) : -1;
+    const at = index < 0 ? siblings.length : index + (adjacent?.position === 'after' ? 1 : 0);
+    return [...siblings.slice(0, at), { ...newNode, parent: parentId }, ...siblings.slice(at)];
+  };
   if (parentId === 'Root') {
-    return [...nodes, { ...newNode, parent: 'Root' }];
+    return addAt(nodes);
   }
   return nodes.map((node) => {
     if (node.id === parentId) {
       return {
         ...node,
-        children: [...(node.children || []), { ...newNode, parent: node.id }],
+        children: addAt(node.children ?? []),
       };
     }
     if (node.children && node.children.length > 0) {
-      return { ...node, children: insertNodeRecursive(node.children, parentId, newNode) };
+      return { ...node, children: insertNodeRecursive(node.children, parentId, newNode, adjacent) };
     }
     return node;
   });
@@ -135,6 +163,34 @@ function reindexTreeRecursive(nodes: WbsNode[], parentCode: string = ''): WbsNod
     }
     return updatedNode;
   });
+}
+
+function recodeBranch(branch: WbsNode, tree: WbsNode[], parent: WbsNode | null): WbsNode {
+  const used = new Set<string>();
+  const collect = (nodes: WbsNode[]) => {
+    for (const node of nodes) {
+      used.add(node.code);
+      if (node.children) collect(node.children);
+    }
+  };
+  collect(tree);
+  const numericSuffix = (code: string) => code.match(/\.(\d+)$/)?.[1].length ?? 0;
+  const recode = (node: WbsNode, prefix: string, ordinal: number, width: number): WbsNode => {
+    const format = (value: number) => prefix
+      ? `${prefix}.${String(value).padStart(width, '0')}` : `${value}.0`;
+    let code = format(ordinal);
+    while (used.has(code)) code = format(++ordinal);
+    used.add(code);
+    return {
+      ...node, code,
+      children: node.children?.map((child, index) => recode(
+        child, code.replace(/\.0$/, ''), index + 1, numericSuffix(child.code) || width,
+      )),
+    };
+  };
+  const siblingWidth = parent?.children?.map((child) => numericSuffix(child.code)).find(Boolean);
+  return recode(branch, parent?.code.replace(/\.0$/, '') ?? '', 1,
+    siblingWidth || numericSuffix(branch.code) || 1);
 }
 
 interface AccessibleModalProps {
@@ -252,6 +308,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
   onNavigateToValidation,
   onProceedToValidation,
   onRegenerate,
+  navigationGuardRef,
 }) => {
   const { can } = useAuth();
   const canUpdateWbs = can(PERMISSIONS.WBS_UPDATE);
@@ -268,6 +325,8 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
   }, []);
 
   const [data, setData] = useState<WbsResultPayload | null>(null);
+  const [savedData, setSavedData] = useState<WbsResultPayload | null>(null);
+  const dirty = data !== savedData;
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({});
 
@@ -285,16 +344,23 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
   const [isStartingAction, setIsStartingAction] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [editStatus, setEditStatus] = useState('');
+  const [resetOpen, setResetOpen] = useState(false);
+  const [leaveOpen, setLeaveOpen] = useState(false);
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
   const [showExportMenu, setShowExportMenu] = useState<boolean>(false);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const exportControllerRef = useRef<AbortController | null>(null);
+  const editControllerRef = useRef<AbortController | null>(null);
+  const pendingNavigation = useRef<(() => void) | null>(null);
 
   // Modals
   const [editingNode, setEditingNode] = useState<WbsNode | null>(null);
   const [movingNode, setMovingNode] = useState<WbsNode | null>(null);
   const [nodePendingDelete, setNodePendingDelete] = useState<WbsNode | null>(null);
-  const [viewEvidenceModal, setViewEvidenceModal] = useState<boolean>(false);
+  const [viewerEvidence, setViewerEvidence] = useState<WbsSourceEvidence | null>(null);
   const [mappingReq, setMappingReq] = useState<UnmappedRequirement | null>(null);
   const [targetParentId, setTargetParentId] = useState<string>('');
 
@@ -312,6 +378,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
         if (!isMounted) return;
 
         setData(res);
+        setSavedData(res);
 
         if (res.wbsTree && res.wbsTree.length > 0) {
           const initialExpanded = res.wbsTree.reduce((acc, rootNode) => {
@@ -351,7 +418,38 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
     };
   }, [project, reloadNonce, template, tenantId, versionId]);
 
-  useEffect(() => () => exportControllerRef.current?.abort(), []);
+  useEffect(() => () => {
+    exportControllerRef.current?.abort();
+    editControllerRef.current?.abort();
+  }, []);
+
+  const guardNavigation = useCallback((proceed: () => void) => {
+    if (editControllerRef.current) return;
+    if (!dirty) {
+      proceed();
+      return;
+    }
+    pendingNavigation.current = proceed;
+    setLeaveOpen(true);
+  }, [dirty]);
+
+  useEffect(() => {
+    if (!navigationGuardRef) return;
+    navigationGuardRef.current = guardNavigation;
+    return () => {
+      if (navigationGuardRef.current === guardNavigation) navigationGuardRef.current = null;
+    };
+  }, [navigationGuardRef, guardNavigation]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -408,7 +506,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
   };
 
   const handleExport = async (format: ExportFormat) => {
-    if (!data || isExporting) return;
+    if (!data || dirty || isExporting) return;
     setShowExportMenu(false);
     setActionError(null);
     setIsExporting(true);
@@ -448,7 +546,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
   };
 
   const runWorkflowAction = async (action: (() => void | Promise<void>) | undefined) => {
-    if (!action || isStartingAction) return;
+    if (!action || dirty || isStartingAction) return;
     setActionError(null);
     setIsStartingAction(true);
     try {
@@ -460,93 +558,68 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
     }
   };
 
-  const handleSaveEdit = async () => {
+  const handleSaveEdit = () => {
     if (!data || !editingNode || isSaving) return;
     setActionError(null);
-    setIsSaving(true);
-
-    const prevTree = data.wbsTree;
     const updatedTree = updateNodeRecursive(data.wbsTree, editingNode);
     setData({ ...data, wbsTree: updatedTree });
     setEditingNode(null);
-
-    try {
-      await updateWbs(tenantId, data.versionId, updatedTree);
-    } catch {
-      setData((curr) => (curr ? { ...curr, wbsTree: prevTree } : null));
-      setActionError('Failed to save deliverable edits. Changes were rolled back.');
-    } finally {
-      setIsSaving(false);
-    }
   };
 
-  const handleConfirmDelete = async () => {
+  const handleConfirmDelete = () => {
     if (!data || !nodePendingDelete || isSaving) return;
     setActionError(null);
-    setIsSaving(true);
-
-    const prevTree = data.wbsTree;
     const filteredTree = removeNodeRecursive(data.wbsTree, nodePendingDelete.id);
     const reindexedTree = reindexTreeRecursive(filteredTree);
-
     setData({ ...data, wbsTree: reindexedTree });
-    if (selectedNodeId === nodePendingDelete.id) {
+    if (selectedNodeId && !findNodeRecursive(reindexedTree, selectedNodeId)) {
       setSelectedNodeId(reindexedTree[0]?.id ?? null);
     }
     setNodePendingDelete(null);
-
-    try {
-      await updateWbs(tenantId, data.versionId, reindexedTree);
-    } catch {
-      setData((curr) => (curr ? { ...curr, wbsTree: prevTree } : null));
-      setSelectedNodeId(nodePendingDelete.id);
-      setActionError('Failed to remove deliverable. Deletion was rolled back.');
-    } finally {
-      setIsSaving(false);
-    }
   };
 
-  const handleExecuteMove = async () => {
-    if (!data || !movingNode || !targetParentId || isSaving) return;
+  const moveBranch = (nodeId: string, target: DropTarget) => {
+    if (!data || !canUpdateWbs || isSaving || target.id === nodeId
+      || isDescendantRecursive(data.wbsTree, target.id, nodeId)) return false;
+    const node = findNodeRecursive(data.wbsTree, nodeId);
+    const anchor = target.id === 'Root' ? null : findNodeRecursive(data.wbsTree, target.id);
+    if (!node || (!anchor && target.id !== 'Root')) return false;
+    const parent = target.position === 'inside' ? target.id : anchor?.parent ?? 'Root';
+    const pruned = removeNodeRecursive(data.wbsTree, nodeId);
+    const branch = parent === node.parent ? node
+      : recodeBranch(node, pruned, findNodeRecursive(pruned, parent));
+    const next = insertNodeRecursive(pruned, parent, branch, target.position === 'inside' ? undefined : target);
+    setData({ ...data, wbsTree: next });
+    setSelectedNodeId(nodeId);
+    setExpandedNodes((prev) => ({ ...prev, [parent]: true }));
     setActionError(null);
+    setEditStatus(`Moved ${node.name}${node.children?.length ? ' and its child steps' : ''}.`);
+    return true;
+  };
 
-    if (targetParentId === movingNode.id || isDescendantRecursive(data.wbsTree, targetParentId, movingNode.id)) {
-      setActionError('Cannot move a node into itself or its own sub-elements.');
-      return;
-    }
-
-    setIsSaving(true);
-    const prevTree = data.wbsTree;
-    const pruned = removeNodeRecursive(data.wbsTree, movingNode.id);
-    const inserted = insertNodeRecursive(pruned, targetParentId, movingNode);
-    const reindexed = reindexTreeRecursive(inserted);
-
-    setData({ ...data, wbsTree: reindexed });
-    setExpandedNodes((prev) => ({ ...prev, [targetParentId]: true }));
-    setMovingNode(null);
-    setTargetParentId('');
-
-    try {
-      await updateWbs(tenantId, data.versionId, reindexed);
-    } catch {
-      setData((curr) => (curr ? { ...curr, wbsTree: prevTree } : null));
-      setActionError('Failed to move deliverable. Relocation was rolled back.');
-    } finally {
-      setIsSaving(false);
+  const handleExecuteMove = () => {
+    if (movingNode && targetParentId && moveBranch(movingNode.id, { id: targetParentId, position: 'inside' })) {
+      setMovingNode(null);
+      setTargetParentId('');
     }
   };
 
-  const handleMapRequirementToNode = async () => {
+  const openMove = (node: WbsNode) => {
+    setMovingNode(node);
+    setTargetParentId(node.parent || 'Root');
+  };
+
+  const clearDrag = () => {
+    setDraggedId(null);
+    setDropTarget(null);
+  };
+
+  const handleMapRequirementToNode = () => {
     if (!data || !mappingReq || !targetParentId || isSaving) return;
     setActionError(null);
-    setIsSaving(true);
-
-    const prevTree = data.wbsTree;
-    const prevUnmapped = data.unmappedRequirements;
-    const prevCoverage = data.scopeCoverage;
 
     const newPackage: WbsNode = {
-      id: `wbs_${Date.now()}`,
+      id: `wbs_${crypto.randomUUID()}`,
       code: '0.0',
       name: mappingReq.title,
       type: targetParentId === 'Root' ? 'Phase' : 'Work Package',
@@ -554,13 +627,10 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
       source: mappingReq.sourceDoc,
       template: data.templateName || 'Aligned with Standard Template',
       confidence: 90,
-      isAiAdded: true,
+      sourceClassification: 'rfp_and_wbs',
+      requirementIds: [mappingReq.id],
       description: `Integrated deliverable mapped from: ${mappingReq.reason}`,
-      evidence: {
-        text: `Requirement ${mappingReq.code} (${mappingReq.title}) allocated to deliverable scope from ${mappingReq.sourceDoc}.`,
-        document: mappingReq.sourceDoc || data.projectName,
-        section: mappingReq.code || 'Contract Clause',
-      },
+      evidence: mappingReq.evidence,
       children: [],
     };
 
@@ -577,6 +647,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
     const newOverallScore = totalReqs > 0 ? Math.round((newMappedCount / totalReqs) * 100) : 0;
 
     const updatedCoverage = {
+      ...data.scopeCoverage,
       overallScore: newOverallScore,
       totalRequirements: totalReqs,
       mappedCount: newMappedCount,
@@ -594,26 +665,40 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
     setExpandedNodes((prev) => ({ ...prev, [targetParentId]: true }));
     setMappingReq(null);
     setTargetParentId('');
+  };
 
+  const persistDraft = async (reset = false) => {
+    if (!data || !canUpdateWbs || editControllerRef.current || (!reset && !dirty)) return;
+    const controller = new AbortController();
+    editControllerRef.current = controller;
+    setIsSaving(true);
+    setActionError(null);
+    setEditStatus('');
     try {
-      await updateWbs(tenantId, data.versionId, reindexed, {
-        ...updatedCoverage,
-        unmappedRequirements: updatedUnmapped,
-      });
-    } catch {
-      setData((curr) =>
-        curr
-          ? {
-              ...curr,
-              wbsTree: prevTree,
-              unmappedRequirements: prevUnmapped,
-              scopeCoverage: prevCoverage,
-            }
-          : null
-      );
-      setActionError('Failed to map requirement to WBS. Assignment was rolled back.');
+      const changedCoverage = data.scopeCoverage !== savedData?.scopeCoverage
+        ? { ...data.scopeCoverage, unmappedRequirements: data.unmappedRequirements } : undefined;
+      const version = reset
+        ? await resetWbs(tenantId, data.versionId, data.revision, controller.signal)
+        : await updateWbs(tenantId, data.versionId, data.wbsTree, changedCoverage,
+          controller.signal, data.revision);
+      if (controller.signal.aborted) return;
+      const saved = presentWbs(version, project, template);
+      setData(saved);
+      setSavedData(saved);
+      if (reset) {
+        setSelectedNodeId(saved.wbsTree[0]?.id ?? null);
+        setExpandedNodes(Object.fromEntries(saved.wbsTree.map((node) => [node.id, true])));
+      }
+      setResetOpen(false);
+      setEditStatus(reset ? 'Original generated WBS restored.' : 'WBS changes saved.');
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setResetOpen(false);
+        setActionError(error instanceof Error ? error.message : 'The WBS could not be saved.');
+      }
     } finally {
-      setIsSaving(false);
+      editControllerRef.current = null;
+      if (!controller.signal.aborted) setIsSaving(false);
     }
   };
 
@@ -622,15 +707,55 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
       const hasChildren = Boolean(node.children && node.children.length > 0);
       const isExpanded = Boolean(expandedNodes[node.id]);
       const isSelected = selectedNodeId === node.id;
+      const classification = node.sourceClassification ?? (node.isAiAdded ? 'ai_added' : undefined);
+      const validDrop = Boolean(draggedId && draggedId !== node.id && data
+        && !isDescendantRecursive(data.wbsTree, node.id, draggedId));
+      const highlight = dropTarget?.id === node.id ? ` wbs-drop-${dropTarget.position}` : '';
+      const positionAt = (event: React.DragEvent<HTMLDivElement>): DropPosition => {
+        const bounds = event.currentTarget.getBoundingClientRect();
+        const fraction = (event.clientY - bounds.top) / bounds.height;
+        return fraction < 0.22 ? 'before' : fraction > 0.78 ? 'after' : 'inside';
+      };
 
       return (
         <div key={node.id} className="wbs-tree-row-wrapper">
           <div
             onClick={() => setSelectedNodeId(node.id)}
-            className={`wbs-tree-row ${isSelected ? 'wbs-tree-row-selected' : 'wbs-tree-row-unselected'}`}
+            className={`wbs-tree-row ${isSelected ? 'wbs-tree-row-selected' : 'wbs-tree-row-unselected'}${classification ? ` wbs-source-step wbs-source-${classification}` : ''}${highlight}${draggedId === node.id ? ' wbs-tree-row-dragging' : ''}`}
             style={{ paddingLeft: `${depth * 18 + 12}px` }}
+            onDragOver={(event) => {
+              if (!validDrop) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = 'move';
+              const position = positionAt(event);
+              setDropTarget((current) => current?.id === node.id && current.position === position
+                ? current : { id: node.id, position });
+            }}
+            onDragLeave={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setDropTarget((current) => current?.id === node.id ? null : current);
+              }
+            }}
+            onDrop={(event) => {
+              if (!validDrop || !draggedId) return;
+              event.preventDefault();
+              moveBranch(draggedId, { id: node.id, position: positionAt(event) });
+              clearDrag();
+            }}
           >
             <div className="wbs-tree-row-left">
+              {canUpdateWbs && <button type="button" className="wbs-drag-handle" draggable={!isSaving}
+                disabled={isSaving} aria-label={`Move ${node.name}`} title="Drag to move, or select to choose a parent"
+                onClick={(event) => { event.stopPropagation(); openMove(node); }}
+                onDragStart={(event) => {
+                  event.dataTransfer.effectAllowed = 'move';
+                  event.dataTransfer.setData('text/plain', node.id);
+                  const row = event.currentTarget.closest('.wbs-tree-row');
+                  if (row) event.dataTransfer.setDragImage(row, 10, 12);
+                  setDraggedId(node.id);
+                  setDropTarget(null);
+                }}
+                onDragEnd={clearDrag}><GripVertical size={15} aria-hidden="true" /></button>}
               <div
                 onClick={(e) => hasChildren && toggleExpand(node.id, e)}
                 className="wbs-tree-toggle-btn"
@@ -657,7 +782,8 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
             </div>
 
             <div className="wbs-tree-node-type">
-              {node.type}
+              <span>{node.type}</span>
+              {classification && <SourceLabel classification={classification} />}
             </div>
           </div>
 
@@ -698,6 +824,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
 
   const confidenceScore = getDisplayConfidence(selectedNode?.confidence);
   const unmappedCount = data.unmappedRequirements?.length ?? 0;
+  const selectedClassification = selectedNode?.sourceClassification ?? (selectedNode?.isAiAdded ? 'ai_added' : undefined);
 
   // Reliable dynamic evidence fallback so no node renders an empty card
   const activeEvidence = selectedNode?.evidence || (selectedNode && !data.generatedExternally ? {
@@ -715,7 +842,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
       </p>}
       {historicalOutput && <p role="status">This saved WBS uses earlier inputs. Your saved edits are preserved. Regenerate explicitly to use the current inputs.</p>}
       {onBack && (
-        <button type="button" className="project-back-button" onClick={onBack}>
+        <button type="button" className="project-back-button" onClick={() => guardNavigation(onBack)}>
           <ArrowLeft size={15} aria-hidden="true" />
           Back to Project
         </button>
@@ -750,10 +877,18 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
 
         {/* Action Buttons */}
         <div className="wbs-header-actions">
+          {canUpdateWbs && <>
+            <button type="button" className="wbs-btn-validate" disabled={!dirty || isSaving || isStartingAction || isExporting}
+              onClick={() => void persistDraft()}>
+              <Save size={15} aria-hidden="true" /> Save changes
+            </button>
+            <button type="button" className="wbs-btn-regenerate" disabled={isSaving || isStartingAction || isExporting}
+              onClick={() => setResetOpen(true)}>Reset to generated WBS</button>
+          </>}
           {onRegenerate && canGenerateWbs && (
             <button
               type="button"
-              disabled={isSaving || isExporting || isStartingAction}
+              disabled={dirty || isSaving || isExporting || isStartingAction}
               onClick={() => void runWorkflowAction(onRegenerate)}
               className="wbs-btn-regenerate"
             >
@@ -765,7 +900,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
           {handleValidate && canRunValidation && (
             <button
               type="button"
-              disabled={isSaving || isExporting || isStartingAction}
+              disabled={dirty || isSaving || isExporting || isStartingAction}
               onClick={() => void runWorkflowAction(handleValidate)}
               className="wbs-btn-validate"
             >
@@ -778,7 +913,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
           {canCreateExport && <div className="wbs-export-dropdown-wrapper" ref={exportMenuRef}>
             <button
               type="button"
-              disabled={isSaving || isExporting || isStartingAction}
+              disabled={dirty || isSaving || isExporting || isStartingAction}
               onClick={() => setShowExportMenu(!showExportMenu)}
               className="wbs-btn-export"
             >
@@ -820,6 +955,9 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
           </div>}
         </div>
       </div>
+      {(dirty || editStatus || isSaving) && <p className="wbs-edit-status" role="status">
+        {isSaving ? 'Saving the WBS…' : [editStatus, dirty ? 'Unsaved changes' : ''].filter(Boolean).join(' · ')}
+      </p>}
 
       {/* Tabs */}
       <div className="wbs-tabs-container">
@@ -850,29 +988,47 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
         <div className="wbs-structure-grid">
           {/* Tree View */}
           <div className="wbs-tree-card">
-            <div className="wbs-tree-card-header">
-              <span>WBS</span>
-              <span>Type</span>
+            <div className={`wbs-tree-card-header${draggedId ? ' wbs-root-drop' : ''}${dropTarget?.id === 'Root' ? ' wbs-drop-inside' : ''}`}
+                onDragOver={(event) => {
+                  if (!draggedId) return;
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = 'move';
+                  setDropTarget({ id: 'Root', position: 'inside' });
+                }}
+                onDragLeave={() => setDropTarget((current) => current?.id === 'Root' ? null : current)}
+                onDrop={(event) => {
+                  if (!draggedId) return;
+                  event.preventDefault();
+                  moveBranch(draggedId, { id: 'Root', position: 'inside' });
+                  clearDrag();
+                }}>
+              {draggedId ? <span>Drop to move to top level</span> : <><span>WBS</span><span>Type</span></>}
             </div>
 
             <div className="wbs-tree-scroll-area">
               {renderTreeRows(data.wbsTree)}
+              {unmappedCount > 0 && <section className="wbs-missing-preview" aria-label="RFP items missing from WBS">
+                <div className="wbs-missing-preview-heading">
+                  <SourceLabel classification="rfp_only" />
+                  <button type="button" className="wbs-view-doc-btn" onClick={() => setActiveTab('unmapped')}>
+                    View all {unmappedCount}
+                  </button>
+                </div>
+                <ul>{data.unmappedRequirements.slice(0, 3).map((requirement) =>
+                  <li key={requirement.id} className="wbs-source-step wbs-source-rfp_only"><s>{requirement.title}</s></li>)}</ul>
+              </section>}
             </div>
           </div>
 
           {/* Node Inspector */}
           {selectedNode ? (
             <div className="wbs-inspector-card">
-              <div className="wbs-inspector-header">
+              <div className={`wbs-inspector-header${selectedClassification ? ` wbs-source-step wbs-source-${selectedClassification}` : ''}`}>
                 <h2 className="wbs-inspector-title">
                   {selectedNode.code} {selectedNode.name}
                 </h2>
 
-                {selectedNode.isAiAdded && (
-                  <span className="wbs-ai-badge">
-                    <Sparkles size={11} /> AI Added
-                  </span>
-                )}
+                {selectedClassification && <SourceLabel classification={selectedClassification} />}
               </div>
 
               {/* Node Details Grid */}
@@ -947,13 +1103,13 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
                         <span>{activeEvidence.section}</span>
                       </div>
 
-                      <button
+                      {data.sourceDocumentId && can(PERMISSIONS.DOCUMENT_READ) && <button
                         type="button"
-                        onClick={() => setViewEvidenceModal(true)}
+                        onClick={() => setViewerEvidence(activeEvidence)}
                         className="wbs-view-doc-btn"
                       >
                         View in Document
-                      </button>
+                      </button>}
                     </div>
                   </div>
                 ) : (
@@ -977,13 +1133,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
                 <button
                   type="button"
                   disabled={isSaving}
-                  onClick={() => {
-                    setMovingNode(selectedNode);
-                    const options = candidateParents.filter(
-                      (c) => c.id !== selectedNode.id && !isDescendantRecursive(data.wbsTree, c.id, selectedNode.id)
-                    );
-                    setTargetParentId(options.find((c) => c.id === selectedNode.parent)?.id ?? options[0]?.id ?? 'Root');
-                  }}
+                  onClick={() => openMove(selectedNode)}
                   className="wbs-node-op-btn"
                 >
                   <Move size={13} /> Move
@@ -1080,17 +1230,19 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
 
           <div className="wbs-unmapped-list">
             {data.unmappedRequirements?.map((req) => (
-              <div key={req.id} className="wbs-unmapped-item">
+              <div key={req.id} className="wbs-unmapped-item wbs-source-step wbs-source-rfp_only">
                 <div>
                   <span className="wbs-unmapped-code">
                     {req.code}
                   </span>
-                  <span className="wbs-unmapped-item-title">
-                    {req.title}
-                  </span>
+                  <s className="wbs-unmapped-item-title">{req.title}</s>
+                  <SourceLabel classification="rfp_only" />
                   <p className="wbs-unmapped-desc">
                     {req.reason} (Source: {req.sourceDoc})
                   </p>
+                  {req.evidence && data.sourceDocumentId && can(PERMISSIONS.DOCUMENT_READ) &&
+                    <button type="button" className="wbs-view-doc-btn"
+                      onClick={() => setViewerEvidence(req.evidence ?? null)}>View in Document</button>}
                 </div>
 
                 {canUpdateWbs && <button
@@ -1106,6 +1258,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
                 </button>}
               </div>
             ))}
+            {unmappedCount === 0 && <p className="wbs-unmapped-desc">No unmapped RFP requirements were identified for this draft.</p>}
           </div>
         </div>
       )}
@@ -1143,7 +1296,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
             <div className="wbs-modal-footer">
               <button type="button" disabled={isSaving} onClick={() => setEditingNode(null)} className="wbs-modal-cancel-btn">Cancel</button>
               <button type="button" disabled={isSaving} onClick={handleSaveEdit} className="wbs-modal-submit-btn">
-                {isSaving ? 'Saving...' : 'Save Changes'}
+                Apply edit
               </button>
             </div>
           </>
@@ -1173,7 +1326,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
             <div className="wbs-modal-footer">
               <button type="button" disabled={isSaving} onClick={() => setMovingNode(null)} className="wbs-modal-cancel-btn">Cancel</button>
               <button type="button" disabled={isSaving} onClick={handleExecuteMove} className="wbs-modal-submit-btn">
-                {isSaving ? 'Moving...' : 'Move Deliverable'}
+                Move branch
               </button>
             </div>
           </>
@@ -1207,28 +1360,43 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
         )}
       </AccessibleModal>
 
-      <AccessibleModal
-        title={activeEvidence?.document || 'Scope Document'}
-        isOpen={viewEvidenceModal}
-        onClose={() => setViewEvidenceModal(false)}
-        maxWidth="600px"
-      >
-        {activeEvidence && (
-          <>
-            <div className="wbs-evidence-preview-box">
-              <div className="wbs-evidence-section-header">
-                {activeEvidence.section}
-              </div>
-              <p className="wbs-evidence-dialog-text">
-                "{activeEvidence.text}"
-              </p>
-            </div>
-            <div className="wbs-modal-footer">
-              <button type="button" onClick={() => setViewEvidenceModal(false)} className="wbs-modal-submit-btn">Done</button>
-            </div>
-          </>
-        )}
+      <AccessibleModal title="Reset to generated WBS" isOpen={resetOpen}
+        onClose={() => !isSaving && setResetOpen(false)} isDestructive>
+        <p className="wbs-modal-delete-confirm-text">
+          Restore the hierarchy and scope coverage originally generated for this WBS version.
+          Saved and unsaved edits to this version will be replaced.
+        </p>
+        <div className="wbs-modal-footer">
+          <button type="button" disabled={isSaving} className="wbs-modal-cancel-btn"
+            onClick={() => setResetOpen(false)}>Cancel</button>
+          <button type="button" disabled={isSaving} className="wbs-modal-submit-btn wbs-modal-submit-btn-danger"
+            onClick={() => void persistDraft(true)}>{isSaving ? 'Restoring…' : 'Restore generated WBS'}</button>
+        </div>
       </AccessibleModal>
+
+      <AccessibleModal title="Discard unsaved WBS edits?" isOpen={leaveOpen}
+        onClose={() => { setLeaveOpen(false); pendingNavigation.current = null; }} isDestructive>
+        <p className="wbs-modal-delete-confirm-text">Leave this screen and keep the last saved WBS.</p>
+        <div className="wbs-modal-footer">
+          <button type="button" className="wbs-modal-cancel-btn"
+            onClick={() => { setLeaveOpen(false); pendingNavigation.current = null; }}>Keep editing</button>
+          <button type="button" className="wbs-modal-submit-btn wbs-modal-submit-btn-danger"
+            onClick={() => {
+              const proceed = pendingNavigation.current;
+              pendingNavigation.current = null;
+              setLeaveOpen(false);
+              setData(savedData);
+              setEditStatus('');
+              proceed?.();
+            }}>Discard and leave</button>
+        </div>
+      </AccessibleModal>
+
+      {viewerEvidence && data.sourceDocumentId && can(PERMISSIONS.DOCUMENT_READ) &&
+        <DocumentViewer tenantId={tenantId}
+          source={{ id: data.sourceDocumentId, project_id: project.id, file_name: viewerEvidence.document }}
+          evidence={{ text: viewerEvidence.text, pages: viewerEvidence.pages ?? savedEvidencePages(viewerEvidence.section) }}
+          onClose={() => setViewerEvidence(null)} />}
 
       <AccessibleModal
         title="Map Requirement to WBS"

@@ -13,7 +13,7 @@ from app.core.config import Settings
 from app.services.external_summary_transport import ORIGIN
 
 PATH = "/api/v3/wbs"
-MAX_RESULT_BYTES = 2_097_152
+MAX_RESULT_BYTES = 8 * 1024 * 1024
 
 
 class Acknowledgement(BaseModel):

@@ -333,6 +333,18 @@ export function summaryUpdateFromSections(
   };
 }
 
+function presentEvidence(value: unknown, fallback: { text: string; document: string; section: string }) {
+  const evidence = record(value);
+  return {
+    text: stringValue(evidence.text, fallback.text),
+    document: stringValue(evidence.document, fallback.document),
+    section: stringValue(evidence.section, fallback.section),
+    ...(Array.isArray(evidence.pages) ? { pages: evidence.pages.filter(
+      (page): page is number => typeof page === 'number' && Number.isSafeInteger(page) && page > 0,
+    ) } : {}),
+  };
+}
+
 function normalizeNode(value: unknown, indexPath: string, projectName: string, templateName: string, generatedExternally: boolean): WbsNode {
   const source = record(value);
   const children = Array.isArray(source.children)
@@ -343,6 +355,9 @@ function normalizeNode(value: unknown, indexPath: string, projectName: string, t
   const name = stringValue(source.name, `WBS item ${indexPath}`);
   const description = stringValue(source.description, `Generated scope item for ${name}.`);
   const evidence = record(source.evidence);
+  const classification = source.sourceClassification;
+  const sourceClassification = classification === 'rfp_and_wbs' || classification === 'ai_added'
+    || classification === 'needs_review' ? classification : undefined;
   return {
     id: stringValue(source.id, `node-${indexPath}`),
     code,
@@ -353,12 +368,13 @@ function normalizeNode(value: unknown, indexPath: string, projectName: string, t
     template: stringValue(source.template, templateName),
     confidence: numberValue(source.confidence, 0),
     isAiAdded: source.isAiAdded === true,
+    sourceClassification,
+    requirementIds: Array.isArray(source.requirementIds)
+      ? source.requirementIds.filter((id): id is string => typeof id === 'string')
+      : undefined,
     description,
-    evidence: generatedExternally && typeof evidence.text !== 'string' ? undefined : {
-      text: stringValue(evidence.text, description),
-      document: stringValue(evidence.document, projectName),
-      section: stringValue(evidence.section, `WBS ${code}`),
-    },
+    evidence: generatedExternally && typeof evidence.text !== 'string' ? undefined
+      : presentEvidence(evidence, { text: description, document: projectName, section: `WBS ${code}` }),
     children,
   };
 }
@@ -399,6 +415,8 @@ export function presentWbs(
     : [];
   return {
     versionId: version.id,
+    revision: version.revision ?? 1,
+    sourceDocumentId: version.source_document_id ?? undefined,
     projectId: project.id,
     projectName: project.name,
     templateName: templateName ?? 'Generated from project scope',
@@ -411,12 +429,16 @@ export function presentWbs(
     aiInsights: [],
     unmappedRequirements: rawUnmapped.map((value, index) => {
       const item = record(value);
+      const evidence = record(item.evidence);
       return {
         id: stringValue(item.id, `unmapped-${index + 1}`),
         code: stringValue(item.code, `REQ-${index + 1}`),
         title: stringValue(item.title, 'Unmapped requirement'),
         sourceDoc: stringValue(item.sourceDoc, project.name),
         reason: stringValue(item.reason, 'No matching WBS work package was found.'),
+        evidence: typeof evidence.text === 'string' ? presentEvidence(evidence, {
+          text: evidence.text, document: project.name, section: 'Source excerpt',
+        }) : undefined,
       };
     }),
     wbsTree: version.tree.map((node, index) => normalizeNode(node, `${index + 1}.0`, project.name, templateName ?? 'Generated baseline', generatedExternally)),

@@ -208,6 +208,10 @@ async def process_wbs_generation(job_id: UUID) -> None:
                     "gapCount": 1,
                 },
             )
+            version.generated_snapshot = {
+                "tree": version.tree,
+                "scope_coverage": version.scope_coverage,
+            }
             db.add(version)
             await db.flush()
             if job.workflow_id:

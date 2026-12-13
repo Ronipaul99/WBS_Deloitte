@@ -116,7 +116,7 @@ Apply these settings to the API, worker and scheduler deployment environments:
 
 ```dotenv
 EXTERNAL_SUMMARY_ENABLED=true
-EXTERNAL_SUMMARY_BASE_URL=https://caring-doormat-pounce.ngrok-free.dev
+EXTERNAL_SUMMARY_BASE_URL=https://euros-concepts-cave-submit.trycloudflare.com
 EXTERNAL_SUMMARY_API_KEY=
 TASKS_EAGER=false
 ```

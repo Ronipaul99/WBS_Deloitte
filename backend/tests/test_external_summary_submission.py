@@ -18,6 +18,7 @@ from app.models.domain import Document, Job, TenantMembership
 from app.models.external_summary import SummaryApiRequest
 from app.schemas.external_summary import SubmissionAcknowledgement
 from app.services import external_summary_submission as service
+from app.services.document_workflow_resume import digest_json
 from app.services.external_summary_transport import (
     ORIGIN,
     SubmissionFailure,
@@ -100,7 +101,7 @@ async def test_fixed_transport_and_acknowledgement(use_key):
     assert len(requests) == 1
     request = requests[0]
     assert str(request.url) == (
-        "https://briefly-equal-saves-formed.trycloudflare.com/api/v2.1/project-summary"
+        "https://euros-concepts-cave-submit.trycloudflare.com/api/v2.1/project-summary"
     )
     assert request.method == "POST"
     assert json.loads(request.content) == {"document_id": str(document)}
@@ -109,6 +110,18 @@ async def test_fixed_transport_and_acknowledgement(use_key):
     assert request.headers["accept-encoding"] == "identity"
     assert SYNTHETIC_KEY not in repr(submission_configuration(policy()))
     assert "external_summary_api_key" not in policy().model_dump()
+
+
+def test_rotated_tunnel_preserves_saved_summary_request_fingerprint():
+    config = submission_configuration(policy())
+    assert config.fingerprint == digest_json([
+        "https://briefly-equal-saves-formed.trycloudflare.com",
+        "/api/v2.1/project-summary",
+        config.connect_timeout,
+        config.total_timeout,
+        config.maximum_bytes,
+        "submission-v1",
+    ])
 
 
 @pytest.mark.parametrize(
@@ -477,7 +490,8 @@ def test_submission_migration_upgrade_downgrade_isolated():
 
     config = Config("alembic.ini")
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_heads() == ["c5d29e7a14b8"]
+    assert len(scripts.get_heads()) == 1
+    assert "d82f6a913b70" in {revision.revision for revision in scripts.walk_revisions()}
     assert scripts.get_revision("d82f6a913b70").down_revision == "c92e6b4a710d"
     path = Path("migrations/versions/d82f6a913b70_external_summary_submission_intents.py")
     spec = importlib.util.spec_from_file_location("isolated_summary_migration", path)

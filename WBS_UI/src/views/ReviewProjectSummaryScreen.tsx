@@ -20,6 +20,7 @@ import {
 import { ApiError } from '../services/apiClient';
 import { getWorkflow } from '../services/documentWorkflowsApi';
 import WorkflowDialog from '../components/WorkflowDialog';
+import DocumentViewer, { type DocumentEvidence } from '../components/DocumentViewer';
 import { startGeneration } from '../services/generationsApi';
 import { presentSummary, summaryUpdateFromSections } from '../services/workflowPresentation';
 import type {
@@ -117,6 +118,7 @@ export default function ReviewProjectSummaryScreen({
   const [retryNonce, setRetryNonce] = useState(0);
   const [confirm, setConfirm] = useState<'discard' | 'refresh' | null>(null);
   const [conflict, setConflict] = useState(false);
+  const [sourceEvidence, setSourceEvidence] = useState<DocumentEvidence | null>(null);
   const controller = useRef<AbortController | null>(null);
   const mutationPending = useRef(false);
   const pendingNavigation = useRef<(() => void) | null>(null);
@@ -484,6 +486,8 @@ export default function ReviewProjectSummaryScreen({
             {currentSection.citations?.map((citation) => <details key={citation.citation_number} id={`citation-${currentSection.order}-${citation.citation_number}`}>
               <summary>Source {citation.citation_number} · Physical pages {citation.pages.join(', ')}</summary>
               <blockquote>{citation.quote}</blockquote>
+              {can(PERMISSIONS.DOCUMENT_READ) && <button type="button" className="workflow-button workflow-button-secondary"
+                onClick={() => setSourceEvidence({ text: citation.quote, pages: citation.pages })}>View in Document</button>}
             </details>)}
           </div>}
 
@@ -565,6 +569,8 @@ export default function ReviewProjectSummaryScreen({
             else onViewWbsStatus();
           }}>View WBS status <ArrowRight size={14} aria-hidden="true" /></button>}
       </div>
+      {sourceEvidence && can(PERMISSIONS.DOCUMENT_READ) && <DocumentViewer tenantId={tenantId} source={document}
+        evidence={sourceEvidence} onClose={() => setSourceEvidence(null)} />}
       {confirm && <WorkflowDialog eyebrow="Unsaved draft" icon={<AlertTriangle size={25} />} children={<p>Choose Keep editing to preserve your local text.</p>} title={confirm === 'refresh' ? 'Review saved version?' : 'Discard unsaved changes?'} description="Your unsaved text will be discarded. Original generated evidence remains saved." onClose={() => { setConfirm(null); pendingNavigation.current = null; }}
         footer={<><button type="button" className="workflow-button workflow-button-secondary" onClick={() => { setConfirm(null); pendingNavigation.current = null; }}>Keep editing</button><button type="button" className="workflow-button workflow-button-primary" onClick={() => { const action = confirm; setConfirm(null); if (action === 'refresh') setRetryNonce((n) => n + 1); else { const proceed = pendingNavigation.current; pendingNavigation.current = null; if (proceed) proceed(); else onDiscard?.(); } }}>Discard changes</button></>} />}
     </div>

@@ -1,0 +1,140 @@
+.document-viewer {
+  width: min(94vw, 1240px);
+  height: min(90dvh, 950px);
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 1px solid #d6e0ed;
+  border-radius: 16px;
+  background: #fff;
+  color: #16243b;
+  box-shadow: 0 26px 90px #11213b4d;
+  overflow: hidden;
+}
+
+.document-viewer::backdrop { background: #142841a8; }
+.document-viewer-layout { height: 100%; display: flex; flex-direction: column; }
+.document-viewer-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 18px;
+  border-bottom: 1px solid #dce4ef;
+  color: #345ea2;
+}
+
+.document-viewer-header > svg { flex-shrink: 0; }
+.document-viewer-header h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: #16243b;
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.document-viewer-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 7px;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 1px solid #cbd9ec;
+  border-radius: 7px;
+  background: #fff;
+  color: #254e8f;
+  font: inherit;
+  font-size: .86rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.document-viewer-action:hover:not(:disabled) { background: #eef4ff; }
+.document-viewer-action:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+.document-viewer-action:disabled { opacity: .45; cursor: default; }
+.document-viewer-body { display: grid; flex: 1; min-height: 0; }
+.document-viewer-body.has-evidence { grid-template-columns: minmax(0, 1fr) minmax(240px, 29%); }
+.document-viewer-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #e9eff6; }
+.document-viewer-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px;
+  border-bottom: 1px solid #dce4ef;
+  background: #f9fbfe;
+  color: #344660;
+}
+
+.document-viewer-toolbar label { display: flex; align-items: center; gap: 6px; font-size: .86rem; }
+.document-viewer-toolbar input {
+  width: 5ch;
+  padding: 6px 4px;
+  border: 1px solid #cbd9ec;
+  border-radius: 5px;
+  background: #fff;
+  color: #16243b;
+  font: inherit;
+}
+
+.document-viewer-jump { margin-left: 5px; }
+.document-viewer-scroll { flex: 1; min-height: 0; padding: 12px; overflow: auto; }
+.document-viewer-paper {
+  position: relative;
+  margin: 0 auto;
+  background: #fff;
+  box-shadow: 0 2px 8px #25385730;
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+}
+
+.document-viewer-paper canvas { display: block; width: 100%; height: 100%; }
+.document-viewer-highlights { position: absolute; inset: 0; pointer-events: none; }
+.document-viewer-highlights > div {
+  position: absolute;
+  background: #ffd23588;
+  border-radius: 2px;
+  mix-blend-mode: multiply;
+}
+
+.document-viewer-notice { margin: 0; padding: 8px 14px; background: #fff6dc; font-size: .87rem; }
+.document-viewer-message { margin: 0; padding: 18px; color: #344660; }
+.document-viewer-text {
+  flex: 1;
+  overflow: auto;
+  margin: 12px;
+  padding: 18px;
+  background: #fff;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.document-viewer-text mark { background: #ffe68b; color: inherit; }
+.document-viewer-evidence { overflow: auto; padding: 20px; border-left: 1px solid #dce4ef; }
+.document-viewer-evidence h3 { margin: 0; font-size: .95rem; }
+.document-viewer-evidence p { margin: 7px 0 0; color: #435675; font-size: .82rem; }
+.document-viewer-evidence blockquote {
+  margin: 13px 0 0;
+  padding: 3px 0 3px 12px;
+  border-left: 3px solid #e7ad24;
+  color: #344660;
+  font-size: .9rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 680px) {
+  .document-viewer { width: calc(100vw - 16px); height: 95dvh; border-radius: 11px; }
+  .document-viewer-header { gap: 7px; padding: 8px; }
+  .document-viewer-header h2 { font-size: .85rem; }
+  .document-viewer-header .document-viewer-action span { display: none; }
+  .document-viewer-body.has-evidence { grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); }
+  .document-viewer-evidence { max-height: 23dvh; padding: 11px 14px; border-left: 0; border-top: 1px solid #dce4ef; }
+}
