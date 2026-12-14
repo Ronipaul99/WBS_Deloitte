@@ -28,6 +28,7 @@ import { presentWbs, withWbsTree } from '../services/workflowPresentation';
 import { savedEvidencePages } from '../services/evidenceText';
 import DocumentViewer from '../components/DocumentViewer';
 import WbsMappingReview from './WbsMappingReview';
+import WbsMappingOverview from './WbsMappingOverview';
 import type {
   ExportFormat,
   ProjectResponse,
@@ -924,20 +925,19 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
   const unmappedCount = data.unmappedRequirements?.length ?? 0;
   const selectedClassification = selectedNode?.sourceClassification ?? (selectedNode?.isAiAdded ? 'ai_added' : undefined);
 
-  // Reliable dynamic evidence fallback so no node renders an empty card
-  const activeEvidence = selectedNode?.evidence || (selectedNode && !data.generatedExternally ? {
-    text: selectedNode.description || `Baseline scope requirement identified for ${selectedNode.name}.`,
-    document: data.projectName || 'Project Specification Document',
-    section: `Section ${selectedNode.code} Scope Clause`,
-  } : null);
+  const activeEvidence = selectedNode?.evidence;
 
   return (
     <div className="wbs-result-container">
-      {data.generationReview && <p className="wbs-action-error-banner" role="status">
-        {data.generationReview === 'partial'
-          ? 'Partial WBS draft. Some project scope may be missing. Review the hierarchy before use.'
-          : 'Generated WBS draft. Human review is required before use.'}
-      </p>}
+      {data.generationReview && <div className="wbs-action-error-banner">
+        <span role="status">
+          {data.generationReview === 'partial'
+            ? 'Partial WBS draft. Some project scope may be missing. Review the hierarchy before use.'
+            : 'Generated WBS draft. Human review is required before use.'}
+        </span>
+        {data.mappingDetails && activeTab !== 'coverage' && <button type="button"
+          className="wbs-view-doc-btn" onClick={() => setActiveTab('coverage')}>Review mapping status</button>}
+      </div>}
       {historicalOutput && <p role="status">This saved WBS uses earlier inputs. Your saved edits are preserved. Regenerate explicitly to use the current inputs.</p>}
       {onBack && (
         <button type="button" className="project-back-button" onClick={() => guardNavigation(onBack)}>
@@ -1181,42 +1181,14 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
                 </p>
               </div>
 
-              {/* Source Evidence Box */}
-              <div>
-                <h3 className="wbs-evidence-title">
-                  Source Evidence
-                </h3>
-                {activeEvidence ? (
-                  <div className="wbs-evidence-box">
-                    <p className="wbs-evidence-quote">
-                      "{activeEvidence.text}"
-                    </p>
-
-                    <div className="wbs-evidence-footer">
-                      <div className="wbs-evidence-meta">
-                        <FileText size={15} color="#DC2626" />
-                        <span className="wbs-evidence-doc-name">
-                          {activeEvidence.document}
-                        </span>
-                        <span>|</span>
-                        <span>{activeEvidence.section}</span>
-                      </div>
-
-                      {data.sourceDocumentId && can(PERMISSIONS.DOCUMENT_READ) && <button
-                        type="button"
-                        onClick={() => setViewerEvidence(activeEvidence)}
-                        className="wbs-view-doc-btn"
-                      >
-                        View in Document
-                      </button>}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="wbs-evidence-empty-box">
-                    No source evidence recorded for this deliverable.
-                  </div>
-                )}
-              </div>
+              {activeEvidence && data.sourceDocumentId && can(PERMISSIONS.DOCUMENT_READ) && (
+                <div>
+                  <button type="button" className="wbs-node-op-btn"
+                    onClick={() => setViewerEvidence(activeEvidence)}>
+                    <FileText size={14} aria-hidden="true" /> View source evidence
+                  </button>
+                </div>
+              )}
 
               {/* Node Operations */}
               {canUpdateWbs && <div className="wbs-node-ops-row">
@@ -1279,12 +1251,18 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
               </div>
             </div>
             <div className="wbs-coverage-kpi-box">
-              <span className="wbs-coverage-kpi-label">Potential Gaps</span>
+              <span className="wbs-coverage-kpi-label">{data.mappingDetails ? 'Unlinked actionable requirements' : 'Potential Gaps'}</span>
               <div className="wbs-kpi-val-gaps">
                 {data.scopeCoverage?.gapCount ?? 0}
               </div>
             </div>
           </div>
+          {data.mappingDetails && <WbsMappingOverview
+            key={data.versionId}
+            tenantId={tenantId}
+            draft={data}
+            onOpenReview={() => setActiveTab('insights')}
+          />}
         </div>
       )}
 
@@ -1350,7 +1328,7 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
                   </p>
                   {req.evidence && data.sourceDocumentId && can(PERMISSIONS.DOCUMENT_READ) &&
                     <button type="button" className="wbs-view-doc-btn"
-                      onClick={() => setViewerEvidence(req.evidence ?? null)}>View in Document</button>}
+                      onClick={() => setViewerEvidence(req.evidence ?? null)}>View source evidence</button>}
                 </div>
 
                 {canUpdateWbs && <button
@@ -1366,7 +1344,9 @@ export const WbsResultScreen: FC<WbsResultScreenProps> = ({
                 </button>}
               </div>
             ))}
-            {unmappedCount === 0 && <p className="wbs-unmapped-desc">No unmapped RFP requirements were identified for this draft.</p>}
+            {unmappedCount === 0 && <p className="wbs-unmapped-desc">
+              {data.mappingDetails ? 'Every identified actionable requirement has a WBS link.' : 'No unmapped RFP requirements were identified for this draft.'}
+            </p>}
           </div>
         </div>
       )}

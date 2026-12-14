@@ -114,6 +114,9 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
                 ],
             },
             "unresolved_issues": ["Review the work plan."],
+            "review_items": [{"status": "REVIEW_REQUIRED"}, {"status": "RESOLVED"}],
+            "completion": {"unresolved_blockers": ["ISSUE:1", "ISSUE:1"]},
+            "proposed_additions": [],
         },
     }
     calls = []
@@ -156,6 +159,7 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
         "summary_id": str(summary_id), "document_id": str(document_id),
         "workflow_id": created["workflow_id"], "expected_summary_revision": 1,
     }
+    assert client.get(summary_path).json()["capabilities"]["can_generate_wbs"] is False
     assert client.post(generations, json=request).status_code == 409
     approved = client.post(summary_path + "/approve", json=approval(1))
     assert approved.status_code == 200, approved.text
@@ -324,6 +328,12 @@ async def test_approved_external_summary_generates_and_imports_exact_wbs_job(
     assert details["unresolvedSources"] == [
         {"id": "S3", "pages": [3, 4], "reason": "Source recovery needed"},
     ]
+    assert details["outstanding"] == {
+        "sourceWindows": 2, "reviewIssues": 1, "completionBlockers": 1, "proposedAdditions": 0,
+    }
+    assert details["outstanding"] == {
+        "sourceWindows": 2, "reviewIssues": 1, "completionBlockers": 1, "proposedAdditions": 0,
+    }
     assert [item["id"] for item in details["plannerItems"]] == ["F1"]
     assert details["plannerItems"][0]["evidence"]["pages"] == [2, 3]
     assert [item["code"] for item in details["templateItems"]] == ["T2"]

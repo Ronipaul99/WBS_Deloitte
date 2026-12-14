@@ -128,6 +128,14 @@ class TemplateEvaluation(BaseModel):
     template_dispositions: list[TemplateDisposition] = Field(default_factory=list)
 
 
+class ReviewItem(BaseModel):
+    status: str | None = None
+
+
+class Completion(BaseModel):
+    unresolved_blockers: list[Identifier] | None = None
+
+
 class ResultData(BaseModel):
     document_id: UUID
     project_id: UUID
@@ -141,6 +149,9 @@ class ResultData(BaseModel):
     scope_model: ScopeModel = Field(default_factory=ScopeModel)
     template_evaluation: TemplateEvaluation = Field(default_factory=TemplateEvaluation)
     unresolved_issues: list[Annotated[str, Field(max_length=2000)]] = Field(default_factory=list)
+    review_items: list[ReviewItem] | None = None
+    completion: Completion = Field(default_factory=Completion)
+    proposed_additions: list[object] | None = None
 
     def review_details(self, *, include_evidence: bool) -> dict:
         recorded = self.scope_model.planner_review_ids() - set(
@@ -175,6 +186,16 @@ class ResultData(BaseModel):
             "sourceDocument": self.filename,
             "sourcePassages": self.coverage.total_source_passages,
             "reviewedPassages": self.coverage.reviewed_source_passages,
+            "outstanding": {
+                "sourceWindows": len(self.coverage.unresolved_source_windows)
+                if "unresolved_source_windows" in self.coverage.model_fields_set else None,
+                "reviewIssues": sum(item.status == "REVIEW_REQUIRED" for item in self.review_items)
+                if self.review_items is not None else None,
+                "completionBlockers": len(set(self.completion.unresolved_blockers))
+                if self.completion.unresolved_blockers is not None else None,
+                "proposedAdditions": len(self.proposed_additions)
+                if self.proposed_additions is not None else None,
+            },
             "unresolvedSources": [
                 {**source, "pages": sorted(source["pages"])} for source in unresolved.values()
             ],

@@ -474,6 +474,12 @@ export interface WbsMappingReview {
   sourceDocument: string;
   sourcePassages: number | null;
   reviewedPassages: number | null;
+  outstanding?: {
+    sourceWindows: number | null;
+    reviewIssues: number | null;
+    completionBlockers: number | null;
+    proposedAdditions: number | null;
+  };
   unresolvedSources: Array<{ id: string; pages: number[]; reason: string }>;
   plannerItems: Array<{
     id: string;
@@ -499,6 +505,7 @@ export interface WbsResultPayload {
   aiInsights: AiInsightItem[];
   unmappedRequirements: UnmappedRequirement[];
   mappingDetails?: WbsMappingDetails;
+  mappingStatus?: { approved: number; unresolvedActivities: number; activities: number };
   plannerRequirements?: WbsPlannerRequirement[];
   wbsTree: WbsNode[];
   generatedExternally?: boolean;

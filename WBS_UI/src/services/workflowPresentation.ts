@@ -530,6 +530,11 @@ export function withWbsTree(data: WbsResultPayload, wbsTree: WbsNode[]): WbsResu
   }
   return {
     ...data, wbsTree, unmappedRequirements, aiInsights,
+    mappingStatus: {
+      approved,
+      unresolvedActivities: unresolved,
+      activities: nodes.filter(node => node.type === 'Work Package' || node.sourceClassification).length,
+    },
     scopeCoverage: {
       ...data.scopeCoverage,
       overallScore: total ? Math.round(approved * 100 / total) : 0,

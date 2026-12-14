@@ -124,7 +124,7 @@ export default function WbsMappingReview({
             {item.reason && <p className="wbs-insight-desc">{item.reason}</p>}
             <div className="wbs-mapping-review-link">
               {item.evidence && onOpenEvidence && <button type="button" className="wbs-view-doc-btn"
-                onClick={() => onOpenEvidence(item.evidence!)}>View in Document</button>}
+                onClick={() => onOpenEvidence(item.evidence!)}>View source evidence</button>}
               {addedProviderItems.has(item.id) ? <span className="wbs-insight-desc">Added for source review</span> :
                 onAddRequirement && <button type="button" className="wbs-view-doc-btn"
                   onClick={() => onAddRequirement(item.title, item.evidence, item.id)}>Add as requirement</button>}

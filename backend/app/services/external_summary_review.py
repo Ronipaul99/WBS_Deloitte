@@ -127,7 +127,8 @@ async def read_structured(db, tenant_id, document_id, summary):
             structured_summary=structured,
             capabilities=(
                 SummaryCapabilities(can_generate_wbs=True, reason=None)
-                if get_settings().external_wbs_enabled else SummaryCapabilities()
+                if get_settings().external_wbs_enabled and summary.is_approved
+                else SummaryCapabilities()
             ),
             provenance=SummaryImportProvenance(
                 request_id=request.id,
